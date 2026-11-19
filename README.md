@@ -207,14 +207,14 @@ Every package is `0.0.0`. Anything may change without a deprecation period: the 
 ## Develop
 
 ```
-cargo test                  # sequencer, window registry, persistence
+cargo test                  # sequencer, window registry, persistence, and the Rust snippet above compiled as written
 npm install
 npm run link:dock-core      # until dock-core is published: build and link a local checkout
 npm test                    # window side, against an in-memory sequencer
 npm run typecheck
 ```
 
-The example in `examples/basic` is a runnable app: `node examples/basic/scripts/vendor.mjs`, then `cargo build` in `examples/basic/src-tauri`. `npm run e2e` starts it and drives two real windows over the DevTools protocol (Windows/WebView2 only; set `DOCK_EXAMPLE_EXE` if the binary is not under `CARGO_TARGET_DIR` or `target`).
+The example in `examples/basic` is a runnable app: `node examples/basic/scripts/vendor.mjs`, then `cargo build` in `examples/basic/src-tauri`. `npm run e2e` starts it and drives two real windows over the DevTools protocol (Windows/WebView2 only; the binary is looked for in `examples/basic/src-tauri/target` (or under `CARGO_TARGET_DIR`; `DOCK_EXAMPLE_EXE` names it directly), and a missing build fails the run instead of skipping it).
 
 ## License
 

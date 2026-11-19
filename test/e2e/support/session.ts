@@ -1,9 +1,12 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { launch, type App, type Page } from './cdp.ts';
 
-/** Where the example binary is built; override with `DOCK_EXAMPLE_EXE`. */
-export const exe = process.env['DOCK_EXAMPLE_EXE'] ?? join(process.env['CARGO_TARGET_DIR'] ?? 'target', 'debug', 'dock-basic-example.exe');
+/** Where `cargo build` in the example puts its binary when nothing redirects it. */
+const exampleTarget = fileURLToPath(new URL('../../../examples/basic/src-tauri/target', import.meta.url));
+/** Where the example binary is built; override with `DOCK_EXAMPLE_EXE`, or `CARGO_TARGET_DIR` when the build was redirected. */
+export const exe = process.env['DOCK_EXAMPLE_EXE'] ?? join(process.env['CARGO_TARGET_DIR'] ?? exampleTarget, 'debug', 'dock-basic-example.exe');
 export const shots = process.env['DOCK_E2E_SHOTS'];
 export const runnable = process.platform === 'win32' && existsSync(exe);
 

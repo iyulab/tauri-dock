@@ -35,6 +35,10 @@ for what may change without notice.
 - `@iyulab/tauri-dock/testing`: `MemoryBroker`, an in-memory stand-in for the plugin for tests in plain Node.
 - `DockCommandError` with code `not-allowed` for a missing permission, naming the permission and where to add it.
 - README: install from checkouts, a first window, more windows, what is kept, troubleshooting.
+- `Builder::restore_window_geometry` (default on, with `persist`): the position and size of the windows for extra roots are
+  stored in the same file, by root, and each window reopens where its root was last seen. A position on a monitor that is gone
+  is dropped and a window too big for its monitor is made smaller. The file only gained a field: an older build ignores it,
+  and a file without it restores as before.
 
 ### Changed
 
@@ -45,6 +49,9 @@ for what may change without notice.
 
 ### Fixed
 
+- A window torn off onto a monitor whose scale differs from the one it was made on opened far from the drop point: its size
+  was judged at the wrong scale and the system moved it again on arrival. It is now sized for the monitor it lands on and put
+  back if the system moved it.
 - A stored file that does not parse (for example cut off by a crash) was replaced by the next save without a trace. It is
   kept as `<file>.rejected`, reported through `onRestoreError` (or `onError`), and the workspace starts from `initial`.
 - A secondary window whose renderer had died could not be closed and held its panels until the app quit.

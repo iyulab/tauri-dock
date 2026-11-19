@@ -123,18 +123,31 @@ test('a root that has a window is left alone', async () => {
   assert.deepEqual(panelsIn(main, 'r2').sort(), ['x', 'y']);
 });
 
-test('a root whose window was reported gone is dealt with, but only once the grace period has passed', async () => {
+test('a root whose window was reported gone has its content taken back at once, not after the grace period', async () => {
   const broker = new FakeBroker();
   broker.roots.set('dock-1', 'r2');
   const main = await primary(broker, seed(), { reopenWindows: false });
   await tick(20);
+  assert.deepEqual(panelsIn(main, 'r2').sort(), ['x', 'y']);
   broker.roots.delete('dock-1');
   broker.emitWindowEvent({ kind: 'closed', root: 'r2', label: 'dock-1' });
-  await tick(10);
-  assert.deepEqual(panelsIn(main, 'r2').sort(), ['x', 'y']);
-  await tick(GRACE + 80);
+  // the window existed and is gone: nothing is on its way, so there is nothing to wait for (the grace period is 40 ms)
+  await tick(15);
   assert.equal(main.store.getState().roots['r2'], undefined);
   assert.deepEqual(panelsIn(main, 'main').sort(), ['a', 'x', 'y']);
+});
+
+test('a window reported closed for a root that is no longer in the workspace changes nothing', async () => {
+  const broker = new FakeBroker();
+  broker.roots.set('dock-1', 'r2');
+  const errors: unknown[] = [];
+  const main = await primary(broker, seed(), { reopenWindows: false, onError: (e) => errors.push(e) });
+  const before = state(main);
+  // what a window that closed itself leaves behind: it moved its panels away and removed its root first
+  broker.emitWindowEvent({ kind: 'closed', root: 'gone-already', label: 'dock-9' });
+  await tick(GRACE + 30);
+  assert.equal(state(main), before);
+  assert.deepEqual(errors, []);
 });
 
 test('a root added before its window is opened is not taken back in between', async () => {

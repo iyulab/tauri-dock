@@ -61,16 +61,28 @@ export class RealMouse {
     const child = spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command', '-'], { stdio: ['pipe', 'pipe', 'ignore'] });
     child.stdin.write(`${SCRIPT}\n`);
     const mouse = new RealMouse(child);
-    await new Promise<void>((resolve) => mouse.#waiting.push(() => resolve()));
+    await mouse.#answer(new Promise<string>((resolve) => mouse.#waiting.push(resolve)), 'start', 30000);
     mouse.#home = await mouse.position();
     return mouse;
   }
 
-  #send(command: string): Promise<string> {
-    return new Promise((resolve) => {
-      this.#waiting.push(resolve);
-      this.#child.stdin.write(`${command}\n`);
+  /** Waits for the driver's answer, but not for ever: a stuck PowerShell must fail the test, not hang the run. */
+  #answer(answer: Promise<string>, what: string, ms = 15000): Promise<string> {
+    let timer: ReturnType<typeof setTimeout>;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`the mouse driver did not answer "${what}" within ${ms} ms`)), ms);
     });
+    return Promise.race([answer, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  #send(command: string): Promise<string> {
+    return this.#answer(
+      new Promise((resolve) => {
+        this.#waiting.push(resolve);
+        this.#child.stdin.write(`${command}\n`);
+      }),
+      command,
+    );
   }
 
   async position(): Promise<{ x: number; y: number }> {

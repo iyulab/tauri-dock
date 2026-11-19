@@ -1,7 +1,7 @@
 ## Default Permission
 
 Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, open and
-destroy windows for extra roots, find the window under the cursor and relay drag feedback between windows.
+destroy windows for extra roots, confirm a request to close one, find the window under the cursor and relay drag feedback between windows.
 
 #### This default permission set includes the following:
 
@@ -13,6 +13,7 @@ destroy windows for extra roots, find the window under the cursor and relay drag
 - `allow-relay`
 - `allow-list-root-windows`
 - `allow-destroy-window`
+- `allow-close-ack`
 
 ## Permission Table
 
@@ -22,6 +23,32 @@ destroy windows for extra roots, find the window under the cursor and relay drag
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`dock:allow-close-ack`
+
+</td>
+<td>
+
+Enables the close_ack command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dock:deny-close-ack`
+
+</td>
+<td>
+
+Denies the close_ack command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>

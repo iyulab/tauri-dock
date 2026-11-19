@@ -39,6 +39,8 @@ export function tauriTransport(): Transport {
       getCurrentWindow().onCloseRequested(async (event) => {
         // keep the window open until the handler has decided: it destroys the window itself when it should go
         event.preventDefault();
+        // tell the plugin this page is alive and has the request; a page that never does is ended by the plugin
+        await call<void>('close_ack', {}).catch(() => undefined);
         await handler();
       }),
     onShutdown: (handler) => listen(EVENT_SHUTDOWN, () => handler()),

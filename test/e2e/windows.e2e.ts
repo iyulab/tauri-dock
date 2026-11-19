@@ -212,7 +212,7 @@ test('a panel is dragged to another window, torn off into a new one, and the win
   assert.equal(code, 0, 'the app exits cleanly');
 });
 
-test('a window that vanishes without closing properly has its content taken back by the primary window', { skip: !runnable && 'needs the built example on Windows', timeout: 120000 }, async () => {
+test('a window that vanishes without closing properly has its content taken back by the primary window at once', { skip: !runnable && 'needs the built example on Windows', timeout: 120000 }, async () => {
   session?.stop();
   session = await Session.start({ DOCK_EXAMPLE_GRACE_MS: '1500' });
   const main = await session.window('main');
@@ -229,8 +229,9 @@ test('a window that vanishes without closing properly has its content taken back
   // (the page goes away with its window, so its answer never comes: do not wait for it)
   void second.eval(`(async () => { const { getCurrentWindow } = await import('./vendor/tauri-api/window.js'); await getCurrentWindow().destroy(); })()`).catch(() => undefined);
   await main.waitFor(`dock.host.transport.rootWindows().then((all) => !all.some((w) => w.label === 'dock-1'))`, 'the window to be gone');
-  assert.ok(!(await tabs(main)).includes('Editor'), 'the panel is not back yet: the primary window waits in case a window is on its way');
-  await main.waitFor(`dock.element.shadowRoot.querySelectorAll('.tab').length === 4`, 'the panel to come back', 15000);
+  // a window that was there and is gone leaves nothing on its way: the panel comes back without waiting out the grace
+  // period (1500 ms here), which only covers a root whose window has not been opened yet
+  await main.waitFor(`dock.element.shadowRoot.querySelectorAll('.tab').length === 4`, 'the panel to come back at once', 1300);
   assert.deepEqual((await tabs(main)).sort(), ['Console', 'Editor', 'Files', 'Search']);
   assert.equal(JSON.parse(await stateOf(main)).roots[root], undefined, 'and the root is gone with its window');
 });

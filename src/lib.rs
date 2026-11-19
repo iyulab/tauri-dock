@@ -4,12 +4,14 @@
 //! window can apply the same operations to its own copy of the workspace and arrive at the same state. It also opens
 //! the windows that show the extra roots of a workspace. It does not interpret operations or snapshots.
 
+mod closing;
 mod idle;
 mod native;
 mod persist;
 mod registry;
 mod sequencer;
 
+use closing::Closing;
 use idle::Idle;
 use registry::Registry;
 use sequencer::{CatchUp, Sequencer, Snapshot};
@@ -62,6 +64,7 @@ struct Config<R: Runtime> {
     persist: Option<PersistTarget>,
     snapshot_every: usize,
     snapshot_idle: Duration,
+    close_timeout: Duration,
 }
 
 struct Shared<R: Runtime> {
@@ -76,6 +79,8 @@ struct Shared<R: Runtime> {
     restore_error: Mutex<Option<String>>,
     /// Runs out when operations have stopped coming (only counting while the workspace is persisted).
     idle: Idle,
+    /// Close requests of the windows for extra roots that their pages have not yet taken up.
+    closing: Closing,
     shutting_down: AtomicBool,
     sequencer: Mutex<Sequencer>,
     registry: Mutex<Registry>,
@@ -326,6 +331,14 @@ fn destroy_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Shared<R>>, r
     }
 }
 
+/// The page of a window confirms that it has received a request to close the window and will decide what to do with it
+/// (move the panels away and close, or keep the window open). Without this the plugin ends the window after
+/// `close_timeout`: a page that cannot answer is dead.
+#[tauri::command]
+fn close_ack<R: Runtime>(window: WebviewWindow<R>, shared: State<'_, Shared<R>>) {
+    shared.closing.settle(window.label());
+}
+
 /// Plugin settings.
 pub struct Builder<R: Runtime = tauri::Wry> {
     primary: String,
@@ -336,6 +349,7 @@ pub struct Builder<R: Runtime = tauri::Wry> {
     persist: Option<PersistTarget>,
     snapshot_every: usize,
     snapshot_idle: Duration,
+    close_timeout: Duration,
 }
 
 impl<R: Runtime> Default for Builder<R> {
@@ -349,6 +363,7 @@ impl<R: Runtime> Default for Builder<R> {
             persist: None,
             snapshot_every: 256,
             snapshot_idle: Duration::from_secs(2),
+            close_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -424,6 +439,15 @@ impl<R: Runtime> Builder<R> {
         self
     }
 
+    /// How long a window for an extra root has to take up a request to close it. Its page answers at once (it then moves
+    /// the panels away and closes the window itself); a page that is dead cannot, and without this the window could not
+    /// be closed. Once the time is up the plugin destroys the window, and the primary window takes its content back.
+    /// `Duration::ZERO` waits forever. Defaults to 5 seconds.
+    pub fn close_timeout(mut self, timeout: Duration) -> Self {
+        self.close_timeout = timeout;
+        self
+    }
+
     pub fn build(self) -> TauriPlugin<R> {
         let config = Config {
             primary: self.primary,
@@ -434,9 +458,10 @@ impl<R: Runtime> Builder<R> {
             persist: self.persist,
             snapshot_every: self.snapshot_every,
             snapshot_idle: self.snapshot_idle,
+            close_timeout: self.close_timeout,
         };
         PluginBuilder::new("dock")
-            .invoke_handler(tauri::generate_handler![hello, submit, snapshot, open_root_window, window_at, relay, list_root_windows, destroy_window])
+            .invoke_handler(tauri::generate_handler![hello, submit, snapshot, open_root_window, window_at, relay, list_root_windows, destroy_window, close_ack])
             .setup(move |app, _api| {
                 let persist_path = match &config.persist {
                     None => None,
@@ -457,6 +482,7 @@ impl<R: Runtime> Builder<R> {
                     restored: AtomicBool::new(restored),
                     restore_error: Mutex::new(restore_error),
                     idle: Idle::new(),
+                    closing: Closing::new(),
                     shutting_down: AtomicBool::new(false),
                     sequencer: Mutex::new(sequencer),
                     registry: Mutex::new(Registry::new()),
@@ -506,7 +532,24 @@ impl<R: Runtime> Builder<R> {
                             app.exit(0);
                         });
                     }
+                    // a window the plugin opened: its page decides what a close means; one that does not answer is ended
+                    WindowEvent::CloseRequested { .. } if !shared.config.close_timeout.is_zero() && shared.registry.lock().map(|r| r.root_of(label).is_some()).unwrap_or(false) => {
+                        if let Some(number) = shared.closing.request(label) {
+                            let app = app.clone();
+                            let label = label.clone();
+                            std::thread::spawn(move || {
+                                let shared = app.state::<Shared<R>>();
+                                std::thread::sleep(shared.config.close_timeout);
+                                if shared.closing.expire(&label, number) {
+                                    if let Some(window) = app.get_webview_window(&label) {
+                                        let _ = window.destroy();
+                                    }
+                                }
+                            });
+                        }
+                    }
                     WindowEvent::Destroyed => {
+                        shared.closing.settle(label);
                         let root = shared.registry.lock().ok().and_then(|mut r| r.release(label));
                         if let Some(root) = root {
                             let _ = app.emit(EVENT_WINDOW_CLOSED, serde_json::json!({ "root": root, "label": label }));

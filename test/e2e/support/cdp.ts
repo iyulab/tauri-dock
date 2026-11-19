@@ -105,6 +105,10 @@ export class Page {
 export interface App {
   readonly port: number;
   readonly child: ChildProcess;
+  /** The ids of the WebView2 renderer processes of this app's profile (Windows): one per window that has its own. */
+  rendererPids(): number[];
+  /** Ends a process of this app (a renderer, to see what the app does with a window whose page died). */
+  killPid(pid: number): void;
   /** Lists the pages (one per window) the app has open. */
   pages(): Promise<PageInfo[]>;
   /** Waits for a page whose URL matches and which satisfies `ready`, and connects to it. */
@@ -145,6 +149,12 @@ export async function launch(exe: string, env: Record<string, string> = {}): Pro
     env: { ...process.env, ...env, DOCK_EXAMPLE_DEBUG_PORT: String(port), DOCK_EXAMPLE_PROFILE_DIR: profile },
   });
   const open: Page[] = [];
+  const rendererPids = (): number[] => {
+    if (process.platform !== 'win32') return [];
+    const script = `Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -like '*--type=renderer*' -and $_.CommandLine -like '*${profile.replace(/'/g, "''")}*' } | ForEach-Object { $_.ProcessId }`;
+    const out = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' }).stdout;
+    return out.split(/\s+/).filter(Boolean).map(Number);
+  };
   const pages = async (): Promise<PageInfo[]> => {
     try {
       const r = await fetch(`http://127.0.0.1:${port}/json/list`);
@@ -157,6 +167,8 @@ export async function launch(exe: string, env: Record<string, string> = {}): Pro
     port,
     child,
     pages,
+    rendererPids,
+    killPid: (pid) => void spawnSync('taskkill', ['/PID', String(pid), '/F'], { stdio: 'ignore' }),
     async page(predicate, what, timeoutMs = 20000) {
       const end = Date.now() + timeoutMs;
       while (Date.now() < end) {

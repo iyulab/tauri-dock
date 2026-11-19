@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Runtime, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
 // Environment variables the end-to-end tests use; none of them has to be set to run the example.
 //
@@ -11,6 +11,7 @@ use tauri::{AppHandle, Runtime, WebviewUrl, WebviewWindowBuilder};
 //   `Builder::persist("workspace.json")` to keep it in its data directory.
 // - DOCK_EXAMPLE_SNAPSHOT_EVERY asks a window for a snapshot after that many operations.
 // - DOCK_EXAMPLE_SNAPSHOT_IDLE_MS asks a window for a snapshot after operations have stopped for that many milliseconds.
+// - DOCK_EXAMPLE_CLOSE_TIMEOUT_MS shortens how long a window for an extra root has to take up a request to close it.
 // - DOCK_EXAMPLE_GRACE_MS shortens how long a root may be without a window before it is put right.
 #[cfg(windows)]
 fn with_debug_port<'a, R: Runtime>(builder: WebviewWindowBuilder<'a, R, AppHandle<R>>) -> WebviewWindowBuilder<'a, R, AppHandle<R>> {
@@ -29,6 +30,12 @@ fn with_debug_port<'a, R: Runtime>(builder: WebviewWindowBuilder<'a, R, AppHandl
     builder
 }
 
+/// For the end-to-end tests: asks the window with this label to close, as its close button would.
+#[tauri::command]
+fn request_close<R: Runtime>(app: AppHandle<R>, label: String) -> Result<(), String> {
+    app.get_webview_window(&label).ok_or("no such window")?.close().map_err(|e| e.to_string())
+}
+
 fn main() {
     // every window runs the same page; the grace period reaches it in the query string
     let page = match std::env::var("DOCK_EXAMPLE_GRACE_MS") {
@@ -45,7 +52,11 @@ fn main() {
     if let Some(ms) = std::env::var("DOCK_EXAMPLE_SNAPSHOT_IDLE_MS").ok().and_then(|v| v.parse().ok()) {
         dock = dock.snapshot_idle(std::time::Duration::from_millis(ms));
     }
+    if let Some(ms) = std::env::var("DOCK_EXAMPLE_CLOSE_TIMEOUT_MS").ok().and_then(|v| v.parse().ok()) {
+        dock = dock.close_timeout(std::time::Duration::from_millis(ms));
+    }
     tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![request_close])
         .plugin(dock.build())
         .setup(move |app| {
             let handle = app.handle();

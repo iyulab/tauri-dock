@@ -3,7 +3,7 @@
 [default]
 description = """
 Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, open and
-destroy windows for extra roots, find the window under the cursor and relay drag feedback between windows.
+destroy windows for extra roots, confirm a request to close one, find the window under the cursor and relay drag feedback between windows.
 """
 permissions = [
   "allow-hello",
@@ -14,4 +14,5 @@ permissions = [
   "allow-relay",
   "allow-list-root-windows",
   "allow-destroy-window",
+  "allow-close-ack",
 ]

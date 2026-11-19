@@ -22,8 +22,10 @@ export interface ReconcileOptions {
 }
 
 export interface Reconciler {
-  /** Looks now, for instance because the plugin reported that a window went away. */
+  /** Looks now, for instance because the plugin reported that a window was opened. */
   check(): void;
+  /** The window of `root` is gone: if the root is still in the workspace its content comes back now, without the grace period. */
+  lost(root: string): void;
   stop(): void;
 }
 
@@ -88,6 +90,11 @@ export function reconcileRoots(host: Host, options: ReconcileOptions): Reconcile
 
   return {
     check: () => void check().catch(options.onError),
+    lost: (root) => {
+      // the grace period exists because a root is added before its window opens; this window did exist
+      missingSince.set(root, Date.now() - options.graceMs);
+      void check().catch(options.onError);
+    },
     stop: () => {
       stopped = true;
       clearTimeout(timer);

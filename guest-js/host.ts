@@ -450,7 +450,7 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
   if (host.primary) {
     const reconciler: Reconciler = reconcileRoots(host, { graceMs, onError: reportError });
     stops.push(reconciler.stop);
-    stops.push(await transport.onWindowEvent(() => reconciler.check()));
+    stops.push(await transport.onWindowEvent((event) => (event.kind === 'closed' ? reconciler.lost(event.root) : reconciler.check())));
     // a restored workspace has roots whose windows are gone: open them again
     if (restored && options.reopenWindows !== false) {
       void (async () => {

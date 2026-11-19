@@ -7,6 +7,7 @@ const COMMANDS: &[&str] = &[
     "relay",
     "list_root_windows",
     "destroy_window",
+    "close_ack",
 ];
 
 fn main() {

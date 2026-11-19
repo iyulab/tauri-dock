@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createWorkspace, serialize, tryApply, type Op, type Workspace } from '@iyulab/dock-core';
 import type { Host, JoinOptions } from '../guest-js/host.ts';
-import { FakeBroker } from './support/fake-broker.ts';
+import { MemoryBroker } from '../guest-js/testing.ts';
 import { join } from './support/workspaces.ts';
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -27,7 +27,7 @@ const seed = (): Workspace =>
 
 const state = (h: Host) => serialize(h.store.getState());
 
-async function pair(broker = new FakeBroker(), options: JoinOptions = {}) {
+async function pair(broker = new MemoryBroker(), options: JoinOptions = {}) {
   const main = await join(broker.transport('main'), { initial: seed(), root: 'main', ...options });
   const other = await join(broker.transport('dock-1'), options);
   return { broker, main, other };
@@ -48,7 +48,7 @@ test('a window can read and watch its workspace but cannot write to it, so no ch
 });
 
 test('the primary window starts the workspace and a later window joins it from the snapshot', async () => {
-  const broker = new FakeBroker();
+  const broker = new MemoryBroker();
   const main = await join(broker.transport('main'), { initial: seed(), root: 'main' });
   assert.equal(main.primary, true);
   assert.equal(main.root, 'main');
@@ -62,7 +62,7 @@ test('the primary window starts the workspace and a later window joins it from t
 });
 
 test('a window that joins late is brought up to date with the operations it missed', async () => {
-  const broker = new FakeBroker();
+  const broker = new MemoryBroker();
   const main = await join(broker.transport('main'), { initial: seed(), root: 'main' });
   assert.equal((await main.submit({ type: 'activate', panel: 'b' })).ok, true);
   assert.equal((await main.submit({ type: 'move-panel', panel: 'a', to: { kind: 'root', root: 'r2', ids: { group: 'g9' } } })).ok, true);
@@ -72,7 +72,7 @@ test('a window that joins late is brought up to date with the operations it miss
 });
 
 test('a window that is not the primary cannot join before the workspace exists', async () => {
-  const broker = new FakeBroker();
+  const broker = new MemoryBroker();
   await assert.rejects(join(broker.transport('dock-1')), /not started/);
 });
 
@@ -133,7 +133,7 @@ test('two windows changing the same panel at once end up identical, and the late
 });
 
 test('an operation sequenced between the window listening and the answer to its hello is applied once', async () => {
-  const broker = new FakeBroker();
+  const broker = new MemoryBroker();
   const main = await join(broker.transport('main'), { initial: seed(), root: 'main' });
   const inner = broker.transport('dock-1');
   // sequenced after the window started listening but before the answer is computed: it is in the buffer and in the tail
@@ -146,7 +146,7 @@ test('an operation sequenced between the window listening and the answer to its 
 });
 
 test('an operation sequenced after the answer was computed but before the window has it is applied once', async () => {
-  const broker = new FakeBroker();
+  const broker = new MemoryBroker();
   const main = await join(broker.transport('main'), { initial: seed(), root: 'main' });
   broker.beforeHelloReply = () => {
     broker.beforeHelloReply = null;
@@ -175,7 +175,7 @@ test('a window that misses an announcement asks again and catches up', async () 
 });
 
 test('a submitter whose own announcement is lost, with nothing after it, finds it by asking again', async () => {
-  const { broker, main, other } = await pair(new FakeBroker(), { submitTimeoutMs: 30 });
+  const { broker, main, other } = await pair(new MemoryBroker(), { submitTimeoutMs: 30 });
   broker.dropAnnouncement(1);
   const result = await main.submit({ type: 'activate', panel: 'b' });
   assert.deepEqual(result, { ok: true, seq: 1 });
@@ -206,7 +206,7 @@ test('an announcement already applied is ignored', async () => {
 
 test('a listener that throws does not stop the order from advancing', async () => {
   const errors: unknown[] = [];
-  const { main } = await pair(new FakeBroker(), { onError: (e) => errors.push(e) });
+  const { main } = await pair(new MemoryBroker(), { onError: (e) => errors.push(e) });
   main.store.subscribe(() => {
     throw new Error('listener');
   });
@@ -218,14 +218,14 @@ test('a listener that throws does not stop the order from advancing', async () =
 });
 
 test('a snapshot that is not a valid workspace is refused', async () => {
-  const broker = new FakeBroker();
+  const broker = new MemoryBroker();
   broker.snapshot = { seq: 0, blob: { version: 99 } };
   await assert.rejects(join(broker.transport('dock-1')), /snapshot/);
 });
 
 test('rejections are reported to the host through onRejected', async () => {
   const seen: string[] = [];
-  const { main } = await pair(new FakeBroker(), { onRejected: (op, error) => seen.push(`${op.type}:${error.code}`) });
+  const { main } = await pair(new MemoryBroker(), { onRejected: (op, error) => seen.push(`${op.type}:${error.code}`) });
   await main.submit({ type: 'activate', panel: 'ghost' });
   assert.deepEqual(seen, ['activate:unknown-panel']);
 });

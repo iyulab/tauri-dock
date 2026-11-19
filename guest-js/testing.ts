@@ -1,12 +1,24 @@
-import type { Applied, HelloReply, Transport, WindowAtReply, WindowEvent } from '../../guest-js/host.ts';
 import type { Op } from '@iyulab/dock-core';
+import type { Applied, HelloReply, Transport, WindowAtReply, WindowEvent } from './host.ts';
 
 /**
- * An in-memory stand-in for the Rust sequencer with the same observable behaviour: dense sequence numbers, a snapshot
- * plus a tail, answers computed at the moment of the call. Delivery to windows can be held, dropped or interleaved so
- * tests can reproduce the situations a real transport produces.
+ * For tests of an application's windows without a display or a Tauri runtime: an in-memory stand-in for the plugin with
+ * the same observable behaviour as the Rust sequencer — dense sequence numbers, a snapshot plus a tail, answers
+ * computed at the moment of the call. Hand `broker.transport(label)` to `joinDock` once per window; every window then
+ * shares one workspace exactly as in the app. Delivery can be held, dropped or interleaved (`hold`, `release`,
+ * `dropAnnouncement`, `inject`, `beforeHelloReply`) and calls fail on demand, so a test can reproduce what a real
+ * transport does under load: a slow window, a lost announcement, a submit that never answers.
+ *
+ * ```ts
+ * const broker = new MemoryBroker();
+ * const main = await joinDock(broker.transport('main'), { root: 'main', initial });
+ * broker.roots.set('dock-1', 'r2'); // the plugin has opened a window for root r2
+ * const second = await joinDock(broker.transport('dock-1'));
+ * await main.submit(op); // both windows apply it, in order
+ * main.close(); second.close(); // always: they hold timers
+ * ```
  */
-export class FakeBroker {
+export class MemoryBroker {
   seq = 0;
   snapshot: { seq: number; blob: unknown } | null = null;
   tail: Applied[] = [];

@@ -50,6 +50,31 @@ Finding the window under the cursor needs the operating system (windows can over
 
 `host.submit(op)` resolves once the operation has come back in order and been applied, or with the reason the model refused it. `host.store` is a read-only view of the window's workspace (`getState`, `subscribe`); every change goes through `submit`, which puts it in the global order.
 
+## Testing your windows
+
+`@iyulab/tauri-dock/testing` exports `MemoryBroker`, an in-memory stand-in for the plugin: dense sequence numbers, a snapshot plus a tail, one workspace shared by every window that joins through it. It needs no display and no Tauri runtime, so layout behaviour of several windows can be tested in plain Node:
+
+```ts
+import { joinDock } from '@iyulab/tauri-dock';
+import { MemoryBroker } from '@iyulab/tauri-dock/testing';
+
+const broker = new MemoryBroker();
+const main = await joinDock(broker.transport('main'), { root: 'main', initial, reopenWindows: false });
+broker.roots.set('dock-1', 'r2'); // the plugin has opened a window for root r2
+const second = await joinDock(broker.transport('dock-1'));
+await main.submit(op); // both windows apply it, in order
+main.close();
+second.close();
+```
+
+Call `close()` when a test is done. The host's timers do not keep a Node process alive, so a test that fails before reaching `close()` ends promptly instead of stalling the runner. The broker can also hold, drop and interleave announcements (`hold`, `release`, `dropAnnouncement`, `inject`) to reproduce a slow window or a lost message.
+
+## Seeing what happened
+
+- `onApplied(applied, outcome)` in the options of `joinDock` is called for every operation the window applies, in the global order, whoever submitted it (`applied.origin` is the window), with whether the model accepted it: the operation log of the app.
+- `host.fingerprint()` is `{ seq, hash }` of the workspace the window holds. Windows at the same `seq` must have the same `hash`; `findDivergence([{ label, ...fingerprint }, ...])` names the pair that does not (a window that is only behind, at a lower `seq`, is not a divergence). Log the fingerprint of each window to tell, from the outside, whether two windows really show the same layout.
+- `host.store` is read-only (`getState`, `subscribe`); `host.seq` is the last operation applied.
+
 ## Develop
 
 ```

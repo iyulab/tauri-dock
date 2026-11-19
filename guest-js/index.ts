@@ -1,6 +1,8 @@
-export { joinDock } from './host.ts';
+export { findDivergence, joinDock } from './host.ts';
 export type {
   Applied,
+  ApplyOutcome,
+  Fingerprint,
   Host,
   HelloReply,
   JoinOptions,

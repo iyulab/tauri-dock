@@ -1,5 +1,6 @@
 import { evacuateRoot } from './close.ts';
 import type { Host } from './host.ts';
+import { unref } from './timers.ts';
 
 declare function setTimeout(handler: () => void, ms: number): unknown;
 declare function clearTimeout(id: unknown): void;
@@ -71,7 +72,7 @@ export function reconcileRoots(host: Host, options: ReconcileOptions): Reconcile
         }
         for (const root of [...missingSince.keys()]) if (state.roots[root] === undefined) missingSince.delete(root);
         clearTimeout(timer);
-        if (next !== null && !stopped) timer = setTimeout(() => void check().catch(options.onError), next + 5);
+        if (next !== null && !stopped) timer = unref(setTimeout(() => void check().catch(options.onError), next + 5));
       } while (again && !stopped && !host.paused);
     } finally {
       running = false;

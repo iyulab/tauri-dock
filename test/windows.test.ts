@@ -4,11 +4,11 @@ import type { Workspace } from '@iyulab/dock-core';
 import { createDragCoordinator, type DragPort, type DragSession } from '../guest-js/drag.ts';
 import type { JoinOptions, PanelsReturned, Point, WindowAtReply } from '../guest-js/host.ts';
 import { groupsOf } from '../guest-js/tree.ts';
-import { FakeBroker } from './support/fake-broker.ts';
+import { MemoryBroker } from '../guest-js/testing.ts';
 import { build, counter, join, panelsIn, seed, state, tick } from './support/workspaces.ts';
 
 async function windows(options: JoinOptions = {}, initial: Workspace = seed()) {
-  const broker = new FakeBroker();
+  const broker = new MemoryBroker();
   const main = await join(broker.transport('main'), { initial, root: 'main', newId: counter(), ...options });
   broker.roots.set('dock-1', 'r2');
   const second = await join(broker.transport('dock-1'), { newId: counter(), ...options });

@@ -17,6 +17,10 @@
     "./element": {
       "types": "./dist-js/attach.d.ts",
       "default": "./dist-js/attach.js"
+    },
+    "./testing": {
+      "types": "./dist-js/testing.d.ts",
+      "default": "./dist-js/testing.js"
     }
   },
   "files": [

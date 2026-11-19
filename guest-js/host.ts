@@ -1,6 +1,7 @@
 import { createStore, createWorkspace, parseWorkspace, serialize, type Op, type OpError, type Store, type Workspace } from '@iyulab/dock-core';
 import { closeRoot, type CloseResult } from './close.ts';
 import { reconcileRoots, type Reconciler } from './reconcile.ts';
+import { unref } from './timers.ts';
 import { isEmptyRoot, locateGroup, rootOfPanel } from './tree.ts';
 
 /**
@@ -13,6 +14,41 @@ import { isEmptyRoot, locateGroup, rootOfPanel } from './tree.ts';
 
 declare function setTimeout(handler: () => void, ms: number): unknown;
 declare function clearTimeout(id: unknown): void;
+
+/** A short, stable summary of a window's workspace. Windows at the same `seq` must have the same `hash`. */
+export interface Fingerprint {
+  /** The last operation applied here. */
+  readonly seq: number;
+  /** A 53-bit hash of the serialized workspace, in hex. Not a security measure: it only tells equal from different. */
+  readonly hash: string;
+}
+
+function hashText(text: string): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, '0');
+}
+
+/**
+ * Compares what several windows hold. Windows at the same `seq` must hold the same workspace; a different `seq` means
+ * one of them is simply behind, which is not a divergence. Returns what is wrong, or `null` if nothing is.
+ */
+export function findDivergence(windows: ReadonlyArray<{ readonly label: string } & Fingerprint>): string | null {
+  const bySeq = new Map<number, { label: string; hash: string }>();
+  for (const w of windows) {
+    const first = bySeq.get(w.seq);
+    if (first === undefined) bySeq.set(w.seq, { label: w.label, hash: w.hash });
+    else if (first.hash !== w.hash) return `windows "${first.label}" and "${w.label}" are both at seq ${w.seq} but hold different workspaces (${first.hash} vs ${w.hash})`;
+  }
+  return null;
+}
 declare const crypto: { randomUUID(): string };
 
 /** An operation that has been put in the global order. */
@@ -140,6 +176,9 @@ export type SubmitError =
 
 export type SubmitResult = { readonly ok: true; readonly seq: number } | { readonly ok: false; readonly error: SubmitError };
 
+/** What the model made of an operation that was applied in order. */
+export type ApplyOutcome = { readonly ok: true } | { readonly ok: false; readonly error: OpError };
+
 /** The content of a window that went away has come back to the primary window. */
 export interface PanelsReturned {
   /** The root whose window went away (closed by the user, ended by the plugin, or vanished). */
@@ -171,6 +210,12 @@ export interface JoinOptions {
    * fail the join. Without this callback the second case is reported to `onError`.
    */
   readonly onRestoreError?: (error: Error) => Workspace | null | undefined;
+  /**
+   * Called for every operation this window applies, in the global order, whoever submitted it, after the workspace has
+   * changed (or the model refused it: every window refuses the same operations alike). The operation log of the app:
+   * `applied.origin` is the window that submitted it. A callback that throws is reported to `onError`.
+   */
+  readonly onApplied?: (applied: Applied, outcome: ApplyOutcome) => void;
   /**
    * Primary window only: called once the content of a window that went away has come back to the primary window, so the
    * app can tell the user (the layout there changed under them). There is no undo; the panels are simply back. A window
@@ -214,6 +259,8 @@ export interface Host {
   readonly paused: boolean;
   /** The last operation applied here. */
   readonly seq: number;
+  /** A summary of the workspace this window holds, to compare with other windows (see `findDivergence`). */
+  fingerprint(): Fingerprint;
   /** Submits an operation and resolves when it has come back in order and been applied (or refused). */
   submit(op: Op): Promise<SubmitResult>;
   /** Hands the current state to the sequencer, which can then forget the operations before it. */
@@ -280,11 +327,11 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
     const clientSeq = ++nextClientSeq;
     const current: Inflight = { clientSeq, op: job.op, resolve: job.resolve, timer: undefined };
     inflight = current;
-    current.timer = setTimeout(() => {
+    current.timer = unref(setTimeout(() => {
       if (inflight !== current) return;
       // the announcement may have been lost: ask for what we missed, which includes our own operation if it was sequenced
       void resync().then(() => settle(clientSeq, failure('timeout', 'the operation did not come back in the global order')));
-    }, timeoutMs);
+    }, timeoutMs));
     transport.submit(clientSeq, job.op).catch((e: unknown) => settle(clientSeq, failure('transport', e instanceof Error ? e.message : String(e))));
   };
 
@@ -324,6 +371,13 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
       reportError(e);
       // listeners failing leaves the operation applied; anything else means the operation could not be applied at all
       if (!(e instanceof AggregateError)) refused = { code: 'invalid-op', message: e instanceof Error ? e.message : String(e) };
+    }
+    if (options.onApplied) {
+      try {
+        options.onApplied(a, refused ? { ok: false, error: refused } : { ok: true });
+      } catch (e) {
+        reportError(e);
+      }
     }
     if (a.origin !== transport.label) return;
     if (refused) {
@@ -448,6 +502,7 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
     get seq() {
       return applied ?? 0;
     },
+    fingerprint: () => ({ seq: applied ?? 0, hash: hashText(serialize(store.getState())) }),
     submit(op) {
       if (closed) return Promise.resolve(failure('closed', 'the window left the workspace'));
       return new Promise<SubmitResult>((resolve) => {
@@ -532,15 +587,17 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
           return;
         }
         if (timer !== undefined) return;
-        timer = setTimeout(
-          () => {
-            timer = undefined;
-            // a window that is closing destroys itself when it is done
-            if (store.getState().roots[root] !== undefined || paused || closed || closing || leaving) return;
-            leaving = true;
-            transport.destroyWindow(root).catch(reportError);
-          },
-          seen ? 0 : graceMs,
+        timer = unref(
+          setTimeout(
+            () => {
+              timer = undefined;
+              // a window that is closing destroys itself when it is done
+              if (store.getState().roots[root] !== undefined || paused || closed || closing || leaving) return;
+              leaving = true;
+              transport.destroyWindow(root).catch(reportError);
+            },
+            seen ? 0 : graceMs,
+          ),
         );
       };
       stops.push(() => clearTimeout(timer));

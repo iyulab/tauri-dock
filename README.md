@@ -4,6 +4,164 @@ Multi-window layer for [dock-core](https://github.com/iyulab/dock-core): lets se
 
 > Work in progress. Nothing here is published yet, and the API will change.
 
+## Install
+
+Nothing is published yet, so both packages are used from checkouts. Put `dock-core` and `tauri-dock` next to each other, then:
+
+```
+cd tauri-dock
+npm install
+npm run link:dock-core   # builds the dock-core checkout (every time) and links it into node_modules
+npm run build            # builds this package into dist-js
+```
+
+(`DOCK_CORE_PATH` names the dock-core checkout if it is not the sibling directory.) In your app, install both from their folders and add the crate:
+
+```
+npm install ../dock-core ../tauri-dock   # peer dependencies: @iyulab/dock-core (any version) and @tauri-apps/api 2
+```
+
+```toml
+# src-tauri/Cargo.toml
+tauri-plugin-dock = { path = "../../tauri-dock" }
+```
+
+Both packages build into a folder that is not in the repository: a bundler that says only that it cannot resolve `@iyulab/tauri-dock/tauri` means the package has not been built yet. Every package is `0.0.0`, so a version mismatch is never reported as one: `Cannot find module '@iyulab/dock-core/element'` means the dock-core build is older than the code that uses it, so run `npm run link:dock-core` again. After pulling either repository, rebuild both.
+
+## A first window
+
+Rust. The primary window starts the workspace; closing it ends the app. `persist` keeps the layout in a file in the app's data directory (on Windows `%APPDATA%\<identifier>\workspace.json`) and the next run starts from it; `persist_to(path)` takes a path of your own.
+
+```rust
+tauri::Builder::default()
+    .plugin(
+        tauri_plugin_dock::Builder::new()
+            .primary("main")             // the window that starts the workspace
+            .window_url("index.html")    // what the windows for extra roots load
+            .persist("workspace.json")
+            .build(),
+    )
+```
+
+Capability: Tauri refuses the plugin's commands to a window that has no permission for them. Windows the plugin opens are labelled `dock-1`, `dock-2`, and so on.
+
+```json
+{
+  "identifier": "default",
+  "windows": ["main", "dock-*"],
+  "permissions": ["core:default", "dock:default"]
+}
+```
+
+Without `dock:default` the page stays blank and the first call fails with a `DockCommandError` of code `not-allowed` whose message names this fix (Tauri's own text is `dock.hello not allowed. Permissions associated with this command: dock:allow-hello, dock:default`).
+
+Page. Every window runs this same page; the primary window uses `root`, `initial` and `onRestoreError`, the others learn their root from the plugin. The HTML has one `<dock-root>`; panel content is the application's, one node per panel slotted by panel id.
+
+```ts
+import { apply, createWorkspace, type Op } from '@iyulab/dock-core';
+import { defineDockRoot, type DockRoot } from '@iyulab/dock-core/element';
+import { attachRoot } from '@iyulab/tauri-dock/element';
+import { connect } from '@iyulab/tauri-dock/tauri';
+
+// the layout a fresh install starts with, as operations (a "reset layout" replays the same list)
+export const defaultOps: Op[] = [
+  { type: 'add-root', root: 'main' },
+  { type: 'add-panel', panel: { id: 'files', title: 'Files' }, to: { kind: 'root', root: 'main', ids: { group: 'g-files' } } },
+  { type: 'add-panel', panel: { id: 'editor', title: 'Editor' }, to: { kind: 'edge', group: 'g-files', side: 'right', ids: { group: 'g-editor', split: 's-main' } } },
+];
+const initial = defaultOps.reduce((workspace, op) => apply(workspace, op), createWorkspace());
+
+defineDockRoot();
+const element = document.querySelector<DockRoot>('dock-root');
+if (!element) throw new Error('the page has no <dock-root>');
+
+// every window runs this same page; `root`, `initial` and `onRestoreError` matter to the primary window only
+const host = await connect({
+  root: 'main',
+  initial, // used when nothing is stored yet
+  onRestoreError: (error) => {
+    console.warn('the stored layout was not used:', error.message);
+    return initial; // start over; an unusable file is kept next to the stored one as <file>.rejected
+  },
+  onPanelsReturned: (event) => console.info(`${event.panels.map((p) => p.title).join(', ')} moved back from another window`),
+});
+
+// panel content is yours: one node per panel, slotted by panel id, in every window that can show it
+const syncContent = (): void => {
+  const { panels } = host.store.getState();
+  const present = new Set<string>();
+  for (const child of [...element.children]) {
+    const id = child.getAttribute('slot');
+    if (id !== null && id in panels) present.add(id);
+    else child.remove();
+  }
+  for (const [id, panel] of Object.entries(panels)) {
+    if (present.has(id)) continue;
+    const node = document.createElement('div');
+    node.slot = id;
+    node.textContent = `content of ${panel.title}`; // your component goes here
+    element.append(node);
+  }
+};
+syncContent();
+host.store.subscribe(syncContent);
+
+attachRoot(element, host); // the element shows host.store, and what the user does in it is submitted
+```
+
+What the user does in the element (dragging a tab or a splitter, the tab's ✕, which removes the panel from the workspace for good) leaves it as an operation; `attachRoot` submits it, and the element changes only when the operation comes back in the global order. `host.submit(op)` resolves once the operation has been applied, or with the reason the model refused it. `host.store` is a read-only view of the window's workspace (`getState`, `subscribe`).
+
+Finding the window under the cursor needs the operating system (windows can overlap), so it is implemented per platform. It works on Windows; elsewhere it reports `unsupported` and a drag is handled inside its own window only.
+
+## More windows
+
+A workspace has one root per window. A tab dragged out of every window opens a new window where the pointer let go; to do the same from code, add a root, ask the plugin to open its window and move the panel in:
+
+```ts
+import type { Host } from '@iyulab/tauri-dock';
+
+// a panel into a window of its own: the plugin opens the window, then one operation moves the panel there
+export async function openInNewWindow(host: Host, panel: string): Promise<void> {
+  const root = host.newId(); // a fresh root id
+  if (!(await host.submit({ type: 'add-root', root })).ok) return;
+  await host.openRootWindow(root);
+  await host.submit({ type: 'move-panel', panel, to: { kind: 'root', root, ids: { group: host.newId() } } });
+}
+```
+
+Everything that moves between windows is data: the panel's id, title and `params`. **Panel content does not move.** The node you slotted for a panel belongs to the window that created it; the window the panel arrives in creates its own node (`syncContent` above does), and text typed or a scroll position set in the first window stays there. If state should follow a panel, keep it in your application, keyed by panel id.
+
+## What is kept, and what is not
+
+- The workspace (panels, splits, which root each is in) is written to the persisted file when a window hands in a snapshot: 2 seconds after the last operation, after 256 operations in an unbroken run, and when the primary window closes. A force-quit or crash loses at most the operations of the last pause (or the last 256).
+- On the next run the primary window opens a window for every extra root again.
+- **Window position and size are not remembered**: windows reopen at the default size and a default position.
+- Closing a secondary window moves its panels back to the primary window. There is no undo; `onPanelsReturned` lets the app tell the user which panels came back from which window. Closing the primary window ends the app and destroys the others.
+- A file that cannot be used (cut off by a crash, not JSON, from a newer version) is kept next to the stored one as `<file>.rejected`; the app is told through `onRestoreError` and starts from `initial`. Without a callback the error goes to `onError`.
+
+## When something looks wrong
+
+- **A panel is gone**: the tab's ✕ removed it from the workspace. Add it again with an `add-panel` operation.
+- **Two windows disagree**: every change must go through `host.submit`; there is no other way to write. Compare `host.fingerprint()` (`{ seq, hash }`) of the windows: the same `seq` must have the same `hash`, and `findDivergence` names the pair that does not. Reloading a window re-joins it and catches it up.
+- **What happened, and who did it**: `onApplied(applied, outcome)` in the options of `connect` is called for every operation the window applies, in the global order; `applied.origin` is the window that submitted it. `host.seq` is the last operation applied.
+- **Back to the default layout**: there is no reset call, because the default is your own list of operations. Remove everything and replay it:
+
+```ts
+import type { Op } from '@iyulab/dock-core';
+import type { Host } from '@iyulab/tauri-dock';
+
+// back to the default layout, with ordinary operations
+export async function resetLayout(host: Host, defaults: readonly Op[]): Promise<void> {
+  const { panels, roots } = host.store.getState();
+  for (const id of Object.keys(panels)) await host.submit({ type: 'remove-panel', panel: id }); // panels first: a root must be empty to go
+  for (const root of Object.keys(roots)) if (root !== host.root) await host.submit({ type: 'remove-root', root }); // their windows close themselves
+  for (const op of defaults) if (!(op.type === 'add-root' && op.root === host.root)) await host.submit(op);
+}
+```
+
+- **The page is blank**: the capability error above, or a `<dock-root>` whose root is not in the workspace (the element then says which root it asked for).
+- **A secondary window will not close**: its page confirms a close request at once; if the page is dead (its renderer crashed) the plugin ends the window after `close_timeout` (5 s) and the primary window takes the panels back.
+
 ## How it works
 
 Every window keeps its own copy of the workspace and applies to it the same operations in the same order, so the copies stay identical. A window never applies an operation of its own directly:
@@ -23,33 +181,6 @@ The plugin never looks inside an operation or a snapshot. What an operation mean
 - **Windows and roots stay matched**: the plugin does not read the workspace, so the windows keep the two in step. A root whose window has gone (it vanished, or the plugin ended it) has its content taken back by the primary window at once; a root that never got a window (a closing that stopped halfway, an open that failed) is given a grace period first, because a root is added before its window opens; a window whose root is not in the workspace closes itself.
 - **Closing**: closing a secondary window moves its groups back to the primary window (as one operation at a time, so a refusal leaves a consistent state and the window open), removes its root and destroys it. The window's page confirms the request the moment it receives it; a page that does not (its renderer died) is given `close_timeout` (5 seconds by default, `Builder::close_timeout`), after which the plugin destroys the window itself and its panels come back to the primary window. The primary window can tell the user what happened with `onPanelsReturned` (which panels came back from which window; there is no undo). A window whose last panel is moved away closes itself. Closing the primary window ends the app: the other windows are destroyed and the app exits.
 
-## Use
-
-Rust:
-
-```rust
-tauri::Builder::default()
-    .plugin(tauri_plugin_dock::Builder::new().primary("main").window_url("index.html").build())
-```
-
-Allow the plugin in the capability of every window it can open, for example `"windows": ["main", "dock-*"]` with the permission `dock:default`. Without it the plugin's commands are refused by Tauri; the first call then fails with a `DockCommandError` (code `not-allowed`) that names this fix.
-
-Page (the primary window starts the workspace, any window can join):
-
-```ts
-import { defineDockRoot } from '@iyulab/dock-core/element';
-import { connect } from '@iyulab/tauri-dock/tauri';
-import { attachRoot } from '@iyulab/tauri-dock/element';
-
-defineDockRoot();
-const host = await connect({ initial, root: 'main' });
-attachRoot(document.querySelector('dock-root'), host); // the element shows host.store and its intents are submitted
-```
-
-Finding the window under the cursor needs the operating system (windows can overlap), so it is implemented per platform. It works on Windows; elsewhere it reports `unsupported` and a drag is handled inside its own window only.
-
-`host.submit(op)` resolves once the operation has come back in order and been applied, or with the reason the model refused it. `host.store` is a read-only view of the window's workspace (`getState`, `subscribe`); every change goes through `submit`, which puts it in the global order.
-
 ## Testing your windows
 
 `@iyulab/tauri-dock/testing` exports `MemoryBroker`, an in-memory stand-in for the plugin: dense sequence numbers, a snapshot plus a tail, one workspace shared by every window that joins through it. It needs no display and no Tauri runtime, so layout behaviour of several windows can be tested in plain Node:
@@ -68,12 +199,6 @@ second.close();
 ```
 
 Call `close()` when a test is done. The host's timers do not keep a Node process alive, so a test that fails before reaching `close()` ends promptly instead of stalling the runner. The broker can also hold, drop and interleave announcements (`hold`, `release`, `dropAnnouncement`, `inject`) to reproduce a slow window or a lost message.
-
-## Seeing what happened
-
-- `onApplied(applied, outcome)` in the options of `joinDock` is called for every operation the window applies, in the global order, whoever submitted it (`applied.origin` is the window), with whether the model accepted it: the operation log of the app.
-- `host.fingerprint()` is `{ seq, hash }` of the workspace the window holds. Windows at the same `seq` must have the same `hash`; `findDivergence([{ label, ...fingerprint }, ...])` names the pair that does not (a window that is only behind, at a lower `seq`, is not a divergence). Log the fingerprint of each window to tell, from the outside, whether two windows really show the same layout.
-- `host.store` is read-only (`getState`, `subscribe`); `host.seq` is the last operation applied.
 
 ## Develop
 

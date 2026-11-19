@@ -1,7 +1,13 @@
 use tauri::{AppHandle, Runtime, WebviewUrl, WebviewWindowBuilder};
 
-// Set `DOCK_EXAMPLE_DEBUG_PORT` to open the DevTools protocol on that port (WebView2 on Windows), which is how the
-// end-to-end tests drive the windows. Every window of an app must be given the same browser arguments.
+// Environment variables the end-to-end tests use; none of them has to be set to run the example.
+//
+// - DOCK_EXAMPLE_DEBUG_PORT opens the DevTools protocol on that port (WebView2 on Windows), which is how the tests
+//   drive the windows. Every window of an app must be given the same browser arguments.
+// - DOCK_EXAMPLE_STATE_FILE keeps the workspace in that file between runs. A real app would use
+//   `Builder::persist("workspace.json")` to keep it in its data directory.
+// - DOCK_EXAMPLE_SNAPSHOT_EVERY asks a window for a snapshot after that many operations.
+// - DOCK_EXAMPLE_GRACE_MS shortens how long a root may be without a window before it is put right.
 #[cfg(windows)]
 fn with_debug_port<'a, R: Runtime>(builder: WebviewWindowBuilder<'a, R, AppHandle<R>>) -> WebviewWindowBuilder<'a, R, AppHandle<R>> {
     match std::env::var("DOCK_EXAMPLE_DEBUG_PORT") {
@@ -16,11 +22,23 @@ fn with_debug_port<'a, R: Runtime>(builder: WebviewWindowBuilder<'a, R, AppHandl
 }
 
 fn main() {
+    // every window runs the same page; the grace period reaches it in the query string
+    let page = match std::env::var("DOCK_EXAMPLE_GRACE_MS") {
+        Ok(ms) => format!("index.html?grace={ms}"),
+        Err(_) => "index.html".to_owned(),
+    };
+    let mut dock = tauri_plugin_dock::Builder::new().primary("main").window_url(page.clone()).window(with_debug_port);
+    if let Ok(file) = std::env::var("DOCK_EXAMPLE_STATE_FILE") {
+        dock = dock.persist_to(file);
+    }
+    if let Some(every) = std::env::var("DOCK_EXAMPLE_SNAPSHOT_EVERY").ok().and_then(|v| v.parse().ok()) {
+        dock = dock.snapshot_every(every);
+    }
     tauri::Builder::default()
-        .plugin(tauri_plugin_dock::Builder::new().primary("main").window_url("index.html").window(with_debug_port).build())
-        .setup(|app| {
+        .plugin(dock.build())
+        .setup(move |app| {
             let handle = app.handle();
-            with_debug_port(WebviewWindowBuilder::new(handle, "main", WebviewUrl::App("index.html".into())).title("tauri-dock example").inner_size(960.0, 640.0)).build()?;
+            with_debug_port(WebviewWindowBuilder::new(handle, "main", WebviewUrl::App(page.clone().into())).title("tauri-dock example").inner_size(960.0, 640.0)).build()?;
             Ok(())
         })
         .run(tauri::generate_context!())

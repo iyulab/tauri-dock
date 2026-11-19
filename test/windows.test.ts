@@ -1,59 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createWorkspace, serialize, tryApply, type Op, type Workspace } from '@iyulab/dock-core';
+import type { Workspace } from '@iyulab/dock-core';
 import { createDragCoordinator, type DragPort, type DragSession } from '../guest-js/drag.ts';
-import { joinDock, type Host, type JoinOptions, type Point, type WindowAtReply } from '../guest-js/host.ts';
+import type { JoinOptions, Point, WindowAtReply } from '../guest-js/host.ts';
 import { groupsOf } from '../guest-js/tree.ts';
 import { FakeBroker } from './support/fake-broker.ts';
-
-const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function build(ops: Op[]): Workspace {
-  let w = createWorkspace();
-  for (const op of ops) {
-    const r = tryApply(w, op);
-    assert.equal(r.ok, true, JSON.stringify(op));
-    if (r.ok) w = r.workspace;
-  }
-  return w;
-}
-
-/** Root `main` holds `a`; root `r2` holds `x` and `y` in two groups. */
-const seed = (): Workspace =>
-  build([
-    { type: 'add-root', root: 'main' },
-    { type: 'add-root', root: 'r2' },
-    { type: 'add-panel', panel: { id: 'a', title: 'A' }, to: { kind: 'root', root: 'main', ids: { group: 'g1' } } },
-    { type: 'add-panel', panel: { id: 'x', title: 'X' }, to: { kind: 'root', root: 'r2', ids: { group: 'gx' } } },
-    { type: 'add-panel', panel: { id: 'y', title: 'Y' }, to: { kind: 'edge', group: 'gx', side: 'right', ids: { group: 'gy', split: 'sr' } } },
-  ]);
-
-const counter = () => {
-  let n = 0;
-  return () => `id${++n}`;
-};
+import { build, counter, join, panelsIn, seed, state, tick } from './support/workspaces.ts';
 
 async function windows(options: JoinOptions = {}, initial: Workspace = seed()) {
   const broker = new FakeBroker();
-  const main = await joinDock(broker.transport('main'), { initial, root: 'main', newId: counter(), ...options });
+  const main = await join(broker.transport('main'), { initial, root: 'main', newId: counter(), ...options });
   broker.roots.set('dock-1', 'r2');
-  const second = await joinDock(broker.transport('dock-1'), { newId: counter(), ...options });
+  const second = await join(broker.transport('dock-1'), { newId: counter(), ...options });
   return { broker, main, second };
 }
-
-const state = (h: Host) => serialize(h.store.getState());
-const panelsIn = (h: Host, root: string): string[] => {
-  const w = h.store.getState();
-  const out: string[] = [];
-  const walk = (n: unknown): void => {
-    const node = n as { kind: string; panels?: string[]; children?: unknown[] } | null;
-    if (!node) return;
-    if (node.kind === 'tabs') out.push(...(node.panels ?? []));
-    else node.children?.forEach(walk);
-  };
-  walk(w.roots[root]?.node);
-  return out;
-};
 
 /* ------------------------------------------------------------------------------------- closing a window */
 

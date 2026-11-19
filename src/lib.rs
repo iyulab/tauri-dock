@@ -5,6 +5,7 @@
 //! the windows that show the extra roots of a workspace. It does not interpret operations or snapshots.
 
 mod native;
+mod persist;
 mod registry;
 mod sequencer;
 
@@ -12,9 +13,13 @@ use registry::Registry;
 use sequencer::{CatchUp, Sequencer, Snapshot};
 use serde::Serialize;
 use serde_json::Value;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex,
+    },
+    time::{Duration, Instant},
 };
 use tauri::{
     plugin::{Builder as PluginBuilder, TauriPlugin},
@@ -31,6 +36,17 @@ const EVENT_WINDOW_CLOSED: &str = "dock:window-closed";
 const EVENT_RELAY: &str = "dock:relay";
 /// Event announcing that the app is closing: windows stop reconciling and closing policies.
 const EVENT_SHUTDOWN: &str = "dock:shutdown";
+/// Event asking a window for a snapshot of its workspace, so the operations before it can be forgotten and saved.
+const EVENT_SNAPSHOT_REQUEST: &str = "dock:snapshot-request";
+/// How long closing the primary window waits for its last snapshot.
+const SHUTDOWN_SNAPSHOT_WAIT: Duration = Duration::from_millis(3000);
+
+/// Where the workspace is kept between runs.
+enum PersistTarget {
+    /// A file name inside the app's data directory.
+    AppData(String),
+    Path(PathBuf),
+}
 
 /// Adjusts the builder of every window the plugin opens for an extra root.
 type WindowHook<R> = Box<dyn for<'a> Fn(WebviewWindowBuilder<'a, R, AppHandle<R>>) -> WebviewWindowBuilder<'a, R, AppHandle<R>> + Send + Sync>;
@@ -41,10 +57,16 @@ struct Config<R: Runtime> {
     window_size: (f64, f64),
     window_hook: Option<WindowHook<R>>,
     exit_with_primary: bool,
+    persist: Option<PersistTarget>,
+    snapshot_every: usize,
 }
 
 struct Shared<R: Runtime> {
     config: Config<R>,
+    /// Resolved from `config.persist` once the app exists.
+    persist_path: Option<PathBuf>,
+    /// The sequence number at which a snapshot was last asked for, so a slow window is not asked again and again.
+    requested_at: AtomicU64,
     shutting_down: AtomicBool,
     sequencer: Mutex<Sequencer>,
     registry: Mutex<Registry>,
@@ -127,13 +149,23 @@ fn submit<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State
     let mut sequencer = lock(&shared.sequencer)?;
     let applied = sequencer.submit(window.label(), client_seq, op)?;
     app.emit(EVENT_APPLIED, &applied).map_err(|e| Error::new("emit-failed", e))?;
+    // the operations after the last snapshot are kept so that a window can catch up; once there are many, ask the
+    // submitting window (it is alive and answering) for a snapshot so they can be dropped
+    let every = shared.config.snapshot_every;
+    if every > 0 && sequencer.tail_len() >= every && applied.seq >= shared.requested_at.load(Ordering::Relaxed) + every as u64 {
+        shared.requested_at.store(applied.seq, Ordering::Relaxed);
+        let _ = app.emit_to(window.label(), EVENT_SNAPSHOT_REQUEST, applied.seq);
+    }
     Ok(applied.seq)
 }
 
 /// Stores a snapshot taken by a window at the sequence number it has applied. The first one starts the workspace.
 #[tauri::command]
 fn snapshot<R: Runtime>(_app: AppHandle<R>, shared: State<'_, Shared<R>>, seq: u64, blob: Value) -> Result<()> {
-    lock(&shared.sequencer)?.put_snapshot(Snapshot { seq, blob })?;
+    lock(&shared.sequencer)?.put_snapshot(Snapshot { seq, blob: blob.clone() })?;
+    if let Some(path) = &shared.persist_path {
+        persist::save(path, seq, &blob).map_err(|e| Error::new("persist-failed", e))?;
+    }
     Ok(())
 }
 
@@ -274,11 +306,21 @@ pub struct Builder<R: Runtime = tauri::Wry> {
     window_size: (f64, f64),
     window_hook: Option<WindowHook<R>>,
     exit_with_primary: bool,
+    persist: Option<PersistTarget>,
+    snapshot_every: usize,
 }
 
 impl<R: Runtime> Default for Builder<R> {
     fn default() -> Self {
-        Self { primary: "main".to_owned(), window_url: "index.html".to_owned(), window_size: (900.0, 600.0), window_hook: None, exit_with_primary: true }
+        Self {
+            primary: "main".to_owned(),
+            window_url: "index.html".to_owned(),
+            window_size: (900.0, 600.0),
+            window_hook: None,
+            exit_with_primary: true,
+            persist: None,
+            snapshot_every: 256,
+        }
     }
 }
 
@@ -323,6 +365,26 @@ impl<R: Runtime> Builder<R> {
         self
     }
 
+    /// Keeps the workspace in a file of this name in the app's data directory and starts from it on the next run. The
+    /// file is written whenever a window hands in a snapshot, and when the primary window closes.
+    pub fn persist(mut self, file_name: impl Into<String>) -> Self {
+        self.persist = Some(PersistTarget::AppData(file_name.into()));
+        self
+    }
+
+    /// Like `persist`, with the file at `path`.
+    pub fn persist_to(mut self, path: impl Into<PathBuf>) -> Self {
+        self.persist = Some(PersistTarget::Path(path.into()));
+        self
+    }
+
+    /// Asks a window for a snapshot once this many operations have piled up after the last one. `0` never asks.
+    /// Defaults to 256.
+    pub fn snapshot_every(mut self, operations: usize) -> Self {
+        self.snapshot_every = operations;
+        self
+    }
+
     pub fn build(self) -> TauriPlugin<R> {
         let config = Config {
             primary: self.primary,
@@ -330,14 +392,28 @@ impl<R: Runtime> Builder<R> {
             window_size: self.window_size,
             window_hook: self.window_hook,
             exit_with_primary: self.exit_with_primary,
+            persist: self.persist,
+            snapshot_every: self.snapshot_every,
         };
         PluginBuilder::new("dock")
             .invoke_handler(tauri::generate_handler![hello, submit, snapshot, open_root_window, window_at, relay, list_root_windows, destroy_window])
             .setup(move |app, _api| {
+                let persist_path = match &config.persist {
+                    None => None,
+                    Some(PersistTarget::Path(path)) => Some(path.clone()),
+                    Some(PersistTarget::AppData(name)) => Some(app.path().app_data_dir()?.join(name)),
+                };
+                // a stored workspace is the state before any operation of this run
+                let mut sequencer = Sequencer::new();
+                if let Some(blob) = persist_path.as_deref().and_then(persist::load) {
+                    let _ = sequencer.put_snapshot(Snapshot { seq: 0, blob });
+                }
                 app.manage(Shared::<R> {
                     config,
+                    persist_path,
+                    requested_at: AtomicU64::new(0),
                     shutting_down: AtomicBool::new(false),
-                    sequencer: Mutex::new(Sequencer::new()),
+                    sequencer: Mutex::new(sequencer),
                     registry: Mutex::new(Registry::new()),
                 });
                 Ok(())
@@ -350,15 +426,28 @@ impl<R: Runtime> Builder<R> {
                         if shared.shutting_down.swap(true, Ordering::SeqCst) {
                             return; // already shutting down: let this close go through
                         }
-                        // the primary window ends the app: tell the windows first so they stop reconciling, then take them down
+                        // the primary window ends the app: tell the windows so they stop reconciling, save the
+                        // workspace as the primary window sees it, then take the other windows down
                         api.prevent_close();
                         let _ = app.emit(EVENT_SHUTDOWN, ());
-                        for (other, window) in app.webview_windows() {
-                            if other != shared.config.primary {
-                                let _ = window.destroy();
+                        let app = app.clone();
+                        std::thread::spawn(move || {
+                            let shared = app.state::<Shared<R>>();
+                            if shared.persist_path.is_some() {
+                                let before = shared.sequencer.lock().map(|s| s.snapshots_stored()).unwrap_or(0);
+                                let _ = app.emit_to(shared.config.primary.as_str(), EVENT_SNAPSHOT_REQUEST, ());
+                                let deadline = Instant::now() + SHUTDOWN_SNAPSHOT_WAIT;
+                                while Instant::now() < deadline && shared.sequencer.lock().map(|s| s.snapshots_stored()).unwrap_or(before + 1) <= before {
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
                             }
-                        }
-                        app.exit(0);
+                            for (other, window) in app.webview_windows() {
+                                if other != shared.config.primary {
+                                    let _ = window.destroy();
+                                }
+                            }
+                            app.exit(0);
+                        });
                     }
                     WindowEvent::Destroyed => {
                         let root = shared.registry.lock().ok().and_then(|mut r| r.release(label));

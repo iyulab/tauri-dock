@@ -12,9 +12,10 @@ export type {
   SyncReply,
   Transport,
   WindowAtReply,
+  WindowEvent,
   WindowHit,
 } from './host.ts';
-export { closeRoot } from './close.ts';
+export { closeRoot, evacuateRoot } from './close.ts';
 export type { CloseResult } from './close.ts';
 export { createDragCoordinator } from './drag.ts';
 export type { DragCoordinator, DragEvent, DragOptions, DragPort, DragSession } from './drag.ts';

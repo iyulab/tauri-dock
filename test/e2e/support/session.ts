@@ -17,8 +17,8 @@ export class Session {
     this.app = app;
   }
 
-  static async start(): Promise<Session> {
-    return new Session(await launch(exe));
+  static async start(env: Record<string, string> = {}): Promise<Session> {
+    return new Session(await launch(exe, env));
   }
 
   /** Waits for the window with this label to have joined the workspace and returns its page. */

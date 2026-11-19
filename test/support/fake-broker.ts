@@ -1,4 +1,4 @@
-import type { Applied, HelloReply, Transport, WindowAtReply } from '../../guest-js/host.ts';
+import type { Applied, HelloReply, Transport, WindowAtReply, WindowEvent } from '../../guest-js/host.ts';
 import type { Op } from '@iyulab/dock-core';
 
 /**
@@ -20,6 +20,8 @@ export class FakeBroker {
   readonly relayHandlers = new Map<string, (message: unknown) => void>();
   readonly closeHandlers = new Map<string, () => Promise<void>>();
   readonly shutdownHandlers = new Map<string, () => void>();
+  readonly windowEventHandlers = new Map<string, (event: WindowEvent) => void>();
+  readonly snapshotRequestHandlers = new Map<string, () => void>();
   /** What `windowAt` answers, in order; the last one repeats. An `Error` is thrown instead. */
   windowAtReplies: Array<WindowAtReply | Error> = [];
   windowAtDelayMs = 0;
@@ -124,6 +126,14 @@ export class FakeBroker {
         this.shutdownHandlers.set(label, handler);
         return () => void this.shutdownHandlers.delete(label);
       },
+      onWindowEvent: async (handler) => {
+        this.windowEventHandlers.set(label, handler);
+        return () => void this.windowEventHandlers.delete(label);
+      },
+      onSnapshotRequest: async (handler) => {
+        this.snapshotRequestHandlers.set(label, handler);
+        return () => void this.snapshotRequestHandlers.delete(label);
+      },
     };
   }
 
@@ -132,6 +142,16 @@ export class FakeBroker {
     const handler = this.closeHandlers.get(label);
     if (!handler) throw new Error(`${label} does not intercept close requests`);
     return handler();
+  }
+
+  /** The plugin tells every window that a window appeared or went away. */
+  emitWindowEvent(event: WindowEvent): void {
+    for (const handler of this.windowEventHandlers.values()) handler(event);
+  }
+
+  /** The plugin asks a window for a snapshot. */
+  requestSnapshot(label: string): void {
+    this.snapshotRequestHandlers.get(label)?.();
   }
 
   shutdown(): void {

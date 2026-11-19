@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createWorkspace, serialize, tryApply, type Op, type Workspace } from '@iyulab/dock-core';
-import { joinDock, type Host, type JoinOptions } from '../guest-js/host.ts';
+import type { Host, JoinOptions } from '../guest-js/host.ts';
 import { FakeBroker } from './support/fake-broker.ts';
+import { join } from './support/workspaces.ts';
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -27,20 +28,20 @@ const seed = (): Workspace =>
 const state = (h: Host) => serialize(h.store.getState());
 
 async function pair(broker = new FakeBroker(), options: JoinOptions = {}) {
-  const main = await joinDock(broker.transport('main'), { initial: seed(), root: 'main', ...options });
-  const other = await joinDock(broker.transport('dock-1'), options);
+  const main = await join(broker.transport('main'), { initial: seed(), root: 'main', ...options });
+  const other = await join(broker.transport('dock-1'), options);
   return { broker, main, other };
 }
 
 test('the primary window starts the workspace and a later window joins it from the snapshot', async () => {
   const broker = new FakeBroker();
-  const main = await joinDock(broker.transport('main'), { initial: seed(), root: 'main' });
+  const main = await join(broker.transport('main'), { initial: seed(), root: 'main' });
   assert.equal(main.primary, true);
   assert.equal(main.root, 'main');
   assert.equal(main.seq, 0);
   assert.equal(state(main), serialize(seed()));
   broker.roots.set('dock-1', 'r2');
-  const other = await joinDock(broker.transport('dock-1'));
+  const other = await join(broker.transport('dock-1'));
   assert.equal(other.primary, false);
   assert.equal(other.root, 'r2');
   assert.equal(state(other), state(main));
@@ -48,17 +49,17 @@ test('the primary window starts the workspace and a later window joins it from t
 
 test('a window that joins late is brought up to date with the operations it missed', async () => {
   const broker = new FakeBroker();
-  const main = await joinDock(broker.transport('main'), { initial: seed(), root: 'main' });
+  const main = await join(broker.transport('main'), { initial: seed(), root: 'main' });
   assert.equal((await main.submit({ type: 'activate', panel: 'b' })).ok, true);
   assert.equal((await main.submit({ type: 'move-panel', panel: 'a', to: { kind: 'root', root: 'r2', ids: { group: 'g9' } } })).ok, true);
-  const late = await joinDock(broker.transport('dock-1'));
+  const late = await join(broker.transport('dock-1'));
   assert.equal(late.seq, 2);
   assert.equal(state(late), state(main));
 });
 
 test('a window that is not the primary cannot join before the workspace exists', async () => {
   const broker = new FakeBroker();
-  await assert.rejects(joinDock(broker.transport('dock-1')), /not started/);
+  await assert.rejects(join(broker.transport('dock-1')), /not started/);
 });
 
 test('an operation takes effect in the submitting window only when it comes back in order', async () => {
@@ -119,11 +120,11 @@ test('two windows changing the same panel at once end up identical, and the late
 
 test('an operation sequenced between the window listening and the answer to its hello is applied once', async () => {
   const broker = new FakeBroker();
-  const main = await joinDock(broker.transport('main'), { initial: seed(), root: 'main' });
+  const main = await join(broker.transport('main'), { initial: seed(), root: 'main' });
   const inner = broker.transport('dock-1');
   // sequenced after the window started listening but before the answer is computed: it is in the buffer and in the tail
   const transport = { ...inner, hello: (...args: Parameters<typeof inner.hello>) => (broker.inject('main', { type: 'activate', panel: 'b' }), inner.hello(...args)) };
-  const joined = await joinDock(transport);
+  const joined = await join(transport);
   assert.equal(joined.seq, 1);
   assert.equal(state(joined), state(main));
   await main.submit({ type: 'activate', panel: 'a' });
@@ -132,12 +133,12 @@ test('an operation sequenced between the window listening and the answer to its 
 
 test('an operation sequenced after the answer was computed but before the window has it is applied once', async () => {
   const broker = new FakeBroker();
-  const main = await joinDock(broker.transport('main'), { initial: seed(), root: 'main' });
+  const main = await join(broker.transport('main'), { initial: seed(), root: 'main' });
   broker.beforeHelloReply = () => {
     broker.beforeHelloReply = null;
     broker.inject('main', { type: 'activate', panel: 'b' });
   };
-  const joined = await joinDock(broker.transport('dock-1'));
+  const joined = await join(broker.transport('dock-1'));
   await tick();
   assert.equal(joined.seq, 1);
   assert.equal(main.seq, 1);
@@ -205,7 +206,7 @@ test('a listener that throws does not stop the order from advancing', async () =
 test('a snapshot that is not a valid workspace is refused', async () => {
   const broker = new FakeBroker();
   broker.snapshot = { seq: 0, blob: { version: 99 } };
-  await assert.rejects(joinDock(broker.transport('dock-1')), /snapshot/);
+  await assert.rejects(join(broker.transport('dock-1')), /snapshot/);
 });
 
 test('rejections are reported to the host through onRejected', async () => {

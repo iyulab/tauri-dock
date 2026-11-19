@@ -1,11 +1,14 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { joinDock, type Applied, type Host, type HelloReply, type JoinOptions, type RootWindow, type Transport, type WindowAtReply } from './host.ts';
+import { joinDock, type Applied, type Host, type HelloReply, type JoinOptions, type RootWindow, type Transport, type WindowAtReply, type WindowEvent } from './host.ts';
 
 const EVENT_APPLIED = 'dock:applied';
 const EVENT_RELAY = 'dock:relay';
 const EVENT_SHUTDOWN = 'dock:shutdown';
+const EVENT_SNAPSHOT_REQUEST = 'dock:snapshot-request';
+const EVENT_WINDOW_READY = 'dock:window-ready';
+const EVENT_WINDOW_CLOSED = 'dock:window-closed';
 
 /** A command of the plugin failed. `code` is the plugin's stable error code. */
 export class DockCommandError extends Error {
@@ -50,6 +53,14 @@ export function tauriTransport(): Transport {
         await handler();
       }),
     onShutdown: (handler) => listen(EVENT_SHUTDOWN, () => handler()),
+    onSnapshotRequest: (handler) => listen(EVENT_SNAPSHOT_REQUEST, () => handler()),
+    onWindowEvent: async (handler) => {
+      const stops = await Promise.all([
+        listen<{ root: string; label: string }>(EVENT_WINDOW_READY, (e) => handler({ kind: 'ready', ...e.payload } satisfies WindowEvent)),
+        listen<{ root: string; label: string }>(EVENT_WINDOW_CLOSED, (e) => handler({ kind: 'closed', ...e.payload } satisfies WindowEvent)),
+      ]);
+      return () => stops.forEach((stop) => stop());
+    },
   };
 }
 

@@ -1,5 +1,6 @@
 import { createStore, createWorkspace, parseWorkspace, serialize, type Op, type OpError, type Store, type Workspace } from '@iyulab/dock-core';
 import { closeRoot, type CloseResult } from './close.ts';
+import { reconcileRoots, type Reconciler } from './reconcile.ts';
 import { isEmptyRoot } from './tree.ts';
 
 /**
@@ -73,6 +74,13 @@ export interface RootWindow {
   readonly root: string;
 }
 
+/** A window that shows a root has joined, or has gone. */
+export interface WindowEvent {
+  readonly kind: 'ready' | 'closed';
+  readonly root: string;
+  readonly label: string;
+}
+
 /** The connection to the sequencer. The Tauri implementation is in `./tauri`; tests use an in-memory one. */
 export interface Transport {
   /** The label of this window. */
@@ -107,6 +115,10 @@ export interface Transport {
   onCloseRequested(handler: () => Promise<void>): Promise<() => void>;
   /** The app is closing: windows stop reconciling and running closing policies. */
   onShutdown(handler: () => void): Promise<() => void>;
+  /** A window that shows a root joined or went away, however it went. */
+  onWindowEvent(handler: (event: WindowEvent) => void): Promise<() => void>;
+  /** The plugin asks this window for a snapshot of its workspace. */
+  onSnapshotRequest(handler: () => void): Promise<() => void>;
 }
 
 export type SubmitError =
@@ -134,6 +146,18 @@ export interface JoinOptions {
   readonly newId?: () => string;
   /** A window whose last panel is moved away closes itself. Default `true`. Does not apply to the primary window. */
   readonly closeWhenEmptied?: boolean;
+  /**
+   * The snapshot the plugin restored cannot be used (primary window only). Return a workspace to start from instead,
+   * for instance a default layout after telling the user; return nothing to fail the join with the original error.
+   */
+  readonly onRestoreError?: (error: Error) => Workspace | null | undefined;
+  /** After restoring a workspace, the primary window opens a window for every extra root in it. Default `true`. */
+  readonly reopenWindows?: boolean;
+  /**
+   * How long a root may be without a window, and a window without its root, before it is put right (see `reconcile`).
+   * It must be longer than opening a window and moving the first panel into it. Default 10000.
+   */
+  readonly reconcileGraceMs?: number;
   /** Asked before a window is closed by the user or because it was emptied; `false` keeps the window open. */
   readonly onBeforeRootClose?: () => boolean | Promise<boolean>;
   /** An operation this window submitted was refused by the model. */
@@ -193,6 +217,8 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
   let closed = false;
   let paused = false;
   let closing: Promise<CloseResult> | null = null;
+  /** The window has been asked to go away, by its closing policy or because it is orphaned. */
+  let leaving = false;
 
   let nextClientSeq = 0;
   const queue: Array<{ op: Op; resolve: (r: SubmitResult) => void }> = [];
@@ -301,19 +327,33 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
     if (!syncing) drain();
   });
 
+  /** Begins the workspace from `initial`, which the plugin keeps as the state before any operation. */
+  const start = async (initial: Workspace): Promise<void> => {
+    const replaced = store.replace(initial);
+    if (!replaced.ok) throw new Error(`invalid initial workspace: ${replaced.errors[0]}`);
+    await transport.snapshot(0, JSON.parse(serialize(initial)) as unknown);
+    applied = 0;
+    buffer.clear();
+  };
+
   let hello: HelloReply;
+  let restored = false;
   try {
     hello = await transport.hello(null, options.root);
     if (hello.sync.snapshot === null) {
       if (!hello.primary) throw new Error('the workspace has not started yet');
-      const initial = options.initial ?? createWorkspace();
-      const replaced = store.replace(initial);
-      if (!replaced.ok) throw new Error(`invalid initial workspace: ${replaced.errors[0]}`);
-      await transport.snapshot(0, JSON.parse(serialize(initial)) as unknown);
-      applied = 0;
+      await start(options.initial ?? createWorkspace());
       for (const a of hello.sync.tail) buffer.set(a.seq, a);
     } else {
-      load(hello);
+      try {
+        load(hello);
+        restored = hello.primary;
+      } catch (e) {
+        // only the primary window restores; the application decides what a layout that cannot be restored becomes
+        const fresh = hello.primary ? options.onRestoreError?.(e instanceof Error ? e : new Error(String(e))) : undefined;
+        if (!fresh) throw e;
+        await start(fresh);
+      }
     }
   } catch (e) {
     unlisten();
@@ -352,9 +392,14 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
     },
     openRootWindow: (root, at) => transport.openRootWindow(root, at),
     closeRoot() {
-      closing ??= closeRoot(host, options.onBeforeRootClose).finally(() => {
-        closing = null;
-      });
+      closing ??= closeRoot(host, options.onBeforeRootClose)
+        .then((result) => {
+          if (result.ok) leaving = true;
+          return result;
+        })
+        .finally(() => {
+          closing = null;
+        });
       return closing;
     },
     close() {
@@ -372,11 +417,65 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
   stops.push(await transport.onShutdown(() => {
     paused = true;
   }));
+  stops.push(await transport.onSnapshotRequest(() => {
+    host.publishSnapshot().catch((e: unknown) => {
+      // another window handed in a newer one first
+      if (!(typeof e === 'object' && e !== null && 'code' in e && (e as { code: unknown }).code === 'bad-snapshot')) reportError(e);
+    });
+  }));
+  const graceMs = options.reconcileGraceMs ?? 10000;
+  if (host.primary) {
+    const reconciler: Reconciler = reconcileRoots(host, { graceMs, onError: reportError });
+    stops.push(reconciler.stop);
+    stops.push(await transport.onWindowEvent(() => reconciler.check()));
+    // a restored workspace has roots whose windows are gone: open them again
+    if (restored && options.reopenWindows !== false) {
+      void (async () => {
+        for (const root of Object.keys(store.getState().roots)) {
+          if (root === host.root) continue;
+          try {
+            await transport.openRootWindow(root);
+          } catch (e) {
+            reportError(e);
+          }
+        }
+      })();
+    }
+  }
   if (!host.primary && host.root !== null) {
     stops.push(await transport.onCloseRequested(async () => {
       const result = await host.closeRoot();
       if (!result.ok && result.reason !== 'shutdown') reportError(new Error(`the window was not closed: ${result.reason}`));
     }));
+    // a window whose root is not in the workspace (never arrived, or removed) has nothing to show
+    {
+      const root = host.root;
+      let seen = store.getState().roots[root] !== undefined;
+      let timer: unknown;
+      const evaluate = (): void => {
+        if (paused || closed) return;
+        if (store.getState().roots[root] !== undefined) {
+          seen = true;
+          clearTimeout(timer);
+          timer = undefined;
+          return;
+        }
+        if (timer !== undefined) return;
+        timer = setTimeout(
+          () => {
+            timer = undefined;
+            // a window that is closing destroys itself when it is done
+            if (store.getState().roots[root] !== undefined || paused || closed || closing || leaving) return;
+            leaving = true;
+            transport.destroyWindow(root).catch(reportError);
+          },
+          seen ? 0 : graceMs,
+        );
+      };
+      stops.push(() => clearTimeout(timer));
+      stops.push(store.subscribe(evaluate));
+      evaluate();
+    }
     if (options.closeWhenEmptied !== false) {
       const root = host.root;
       let hadContent = !isEmptyRoot(store.getState(), root) && store.getState().roots[root] !== undefined;

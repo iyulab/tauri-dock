@@ -19,6 +19,8 @@ The plugin never looks inside an operation or a snapshot. What an operation mean
 - **Lost announcements**: a window that sees a gap in the order, or never sees its own operation, asks again and catches up.
 - **Windows**: a workspace has one root per window. The plugin opens the window for an extra root and tells everyone when it is ready or gone.
 - **Dragging between windows**: while a button is held only the window that started the drag sees the pointer, so that window asks the plugin which window is under the cursor and tells it what to show (an overlay, then the drop). A drop is committed by the window that receives it, as an ordinary operation. Released over no window of the app, the panel is torn off into a new window: the window is opened first, then one `detach` operation moves the panel, so the workspace never has to be undone if opening fails.
+- **Keeping the workspace**: a window hands in a snapshot when the plugin asks (every so many operations, and when the primary window closes), which lets the plugin forget the operations before it. With `persist` the latest snapshot is also written to a file and the next run starts from it; the primary window then opens a window for every extra root again. A stored layout that cannot be loaded goes to the application (`onRestoreError`), which decides what to start from.
+- **Windows and roots stay matched**: the plugin does not read the workspace, so the windows keep the two in step. A root with no window (a window that vanished, a closing that stopped halfway, an open that failed) has its content taken back by the primary window after a grace period; a window whose root is not in the workspace closes itself.
 - **Closing**: closing a secondary window moves its groups back to the primary window (as one operation at a time, so a refusal leaves a consistent state and the window open), removes its root and destroys it. A window whose last panel is moved away closes itself. Closing the primary window ends the app: the other windows are destroyed and the app exits.
 
 ## Use
@@ -51,7 +53,7 @@ Finding the window under the cursor needs the operating system (windows can over
 ## Develop
 
 ```
-cargo test                  # sequencer and window registry
+cargo test                  # sequencer, window registry, persistence
 npm install
 npm run link:dock-core      # until dock-core is published: build and link a local checkout
 npm test                    # window side, against an in-memory sequencer

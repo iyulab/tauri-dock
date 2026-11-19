@@ -24,10 +24,17 @@ function initialWorkspace() {
   return w;
 }
 
+const grace = Number(new URLSearchParams(location.search).get('grace'));
 const host = await connect({
   initial: initialWorkspace(),
   root: 'main',
+  ...(grace > 0 ? { reconcileGraceMs: grace } : {}),
   onRejected: (op, error) => console.warn(`refused ${op.type}: ${error.message}`),
+  // a stored layout that no longer loads becomes the default layout
+  onRestoreError: (error) => {
+    console.warn(`the stored layout was not used: ${error.message}`);
+    return initialWorkspace();
+  },
 });
 
 // panel content is the application's: here every window keeps a node for every panel of the workspace

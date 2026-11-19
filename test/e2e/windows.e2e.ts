@@ -175,3 +175,26 @@ test('a panel is dragged to another window, torn off into a new one, and the win
   const code = await Promise.race([exited, new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 15000))]);
   assert.equal(code, 0, 'the app exits cleanly');
 });
+
+test('a window that vanishes without closing properly has its content taken back by the primary window', { skip: !runnable && 'needs the built example on Windows', timeout: 120000 }, async () => {
+  session?.stop();
+  session = await Session.start({ DOCK_EXAMPLE_GRACE_MS: '1500' });
+  const main = await session.window('main');
+  await main.waitFor(`dock.element.shadowRoot.querySelector('.tab')`, 'the first render');
+  const button = await main.eval<{ x: number; y: number }>(`(() => { const r = document.getElementById('new-window').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+  await main.click(button.x, button.y);
+  const second = await session.window('dock-1');
+  await second.waitFor('dock.host.root', 'its root');
+  const root = await second.eval<string>('dock.host.root');
+  assert.equal((await main.eval<{ ok: boolean }>(`dock.host.submit({ type: 'move-panel', panel: 'editor', to: { kind: 'root', root: ${JSON.stringify(root)}, ids: { group: 'g9' } } })`)).ok, true);
+  await second.waitFor(`dock.element.shadowRoot.querySelector('.tab')`, 'the moved panel to render');
+
+  // destroyed outright: no close request, so no closing policy ran
+  // (the page goes away with its window, so its answer never comes: do not wait for it)
+  void second.eval(`(async () => { const { getCurrentWindow } = await import('./vendor/tauri-api/window.js'); await getCurrentWindow().destroy(); })()`).catch(() => undefined);
+  await main.waitFor(`dock.host.transport.rootWindows().then((all) => !all.some((w) => w.label === 'dock-1'))`, 'the window to be gone');
+  assert.ok(!(await tabs(main)).includes('Editor'), 'the panel is not back yet: the primary window waits in case a window is on its way');
+  await main.waitFor(`dock.element.shadowRoot.querySelectorAll('.tab').length === 4`, 'the panel to come back', 15000);
+  assert.deepEqual((await tabs(main)).sort(), ['Console', 'Editor', 'Files', 'Search']);
+  assert.equal(JSON.parse(await stateOf(main)).roots[root], undefined, 'and the root is gone with its window');
+});

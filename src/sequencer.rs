@@ -66,6 +66,8 @@ pub struct Sequencer {
     seq: u64,
     snapshot: Option<Snapshot>,
     tail: VecDeque<Applied>,
+    /// How many snapshots have been stored, so a caller can tell that a new one arrived.
+    stored: u64,
 }
 
 impl Sequencer {
@@ -76,6 +78,16 @@ impl Sequencer {
     #[cfg(test)]
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    /// How many operations are kept after the newest snapshot.
+    pub fn tail_len(&self) -> usize {
+        self.tail.len()
+    }
+
+    /// How many snapshots have been stored since the start.
+    pub fn snapshots_stored(&self) -> u64 {
+        self.stored
     }
 
     #[cfg(test)]
@@ -109,6 +121,7 @@ impl Sequencer {
             self.tail.pop_front();
         }
         self.snapshot = Some(snapshot);
+        self.stored += 1;
         Ok(())
     }
 
@@ -258,5 +271,18 @@ mod tests {
         let sync = s.sync(None);
         assert_eq!(serde_json::to_string(&sync.snapshot.unwrap().blob).unwrap(), text);
         assert_eq!(serde_json::to_string(&applied.op).unwrap(), r#"{"type":"add-root","root":"x","z":1,"a":2}"#);
+    }
+
+    #[test]
+    fn the_tail_is_what_a_snapshot_has_not_yet_covered() {
+        let mut s = started();
+        assert_eq!(s.tail_len(), 0);
+        for n in 1..=3 {
+            s.submit("main", n, op(n)).unwrap();
+        }
+        assert_eq!(s.tail_len(), 3);
+        s.put_snapshot(Snapshot { seq: 2, blob: json!(null) }).unwrap();
+        assert_eq!(s.tail_len(), 1);
+        assert_eq!(s.snapshots_stored(), 2);
     }
 }

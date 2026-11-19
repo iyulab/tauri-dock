@@ -2,7 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { describeInvokeFailure } from './command-error.ts';
-import { joinDock, type Applied, type Host, type HelloReply, type JoinOptions, type RootWindow, type Transport, type WindowAtReply, type WindowEvent } from './host.ts';
+import { joinShowingFailure, type ConnectOptions } from './failure.ts';
+import type { Applied, Host, HelloReply, RootWindow, Transport, WindowAtReply, WindowEvent } from './host.ts';
 
 const EVENT_APPLIED = 'dock:applied';
 const EVENT_RELAY = 'dock:relay';
@@ -12,6 +13,7 @@ const EVENT_WINDOW_READY = 'dock:window-ready';
 const EVENT_WINDOW_CLOSED = 'dock:window-closed';
 
 export { DockCommandError } from './command-error.ts';
+export type { ConnectOptions } from './failure.ts';
 
 async function call<T>(command: string, args: Record<string, unknown>): Promise<T> {
   try {
@@ -55,7 +57,11 @@ export function tauriTransport(): Transport {
   };
 }
 
-/** Joins the shared workspace from the current window. */
-export function connect(options?: JoinOptions): Promise<Host> {
-  return joinDock(tauriTransport(), options);
+/**
+ * Joins the shared workspace from the current window. If it cannot (most often because no capability grants the plugin's
+ * permissions to this window), the reason is also written into the page, so a blank window explains itself; see
+ * `ConnectOptions.showFailure`.
+ */
+export function connect(options?: ConnectOptions): Promise<Host> {
+  return joinShowingFailure(tauriTransport, options);
 }

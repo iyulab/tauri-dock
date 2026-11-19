@@ -22,5 +22,5 @@ export type {
 export { closeRoot, evacuateRoot } from './close.ts';
 export type { CloseResult } from './close.ts';
 export { createDragCoordinator } from './drag.ts';
-export type { DragCoordinator, DragEvent, DragOptions, DragPort, DragSession } from './drag.ts';
+export type { DragCoordinator, DragEvent, DragOptions, DragPort, DragSession, WindowPending } from './drag.ts';
 export { groupsOf, isEmptyRoot } from './tree.ts';

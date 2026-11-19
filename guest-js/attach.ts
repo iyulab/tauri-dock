@@ -1,6 +1,6 @@
 import type { Op } from '@iyulab/dock-core';
 import type { DockDragDetail, DockRoot } from '@iyulab/dock-core/element';
-import { createDragCoordinator, type DragOptions } from './drag.ts';
+import { createDragCoordinator, type DragOptions, type WindowPending } from './drag.ts';
 import type { Host } from './host.ts';
 
 /**
@@ -11,6 +11,9 @@ import type { Host } from './host.ts';
  * - a drag that starts in the element is routed by the host: over this or another window it drives that window's
  *   overlay and drop, and released over no window it tears the panel off into a new window. Where the platform cannot
  *   tell windows apart, the element handles the drag by itself.
+ *
+ * - while a torn-off panel's window opens, the element shows the panel as loading and raises `dock-window-pending` on
+ *   itself (`detail` is a `WindowPending`: `phase` `start`, then `done` or `failed`), for an app that draws its own wait.
  *
  * Returns a function that undoes the wiring.
  */
@@ -25,7 +28,13 @@ export function attachRoot(element: DockRoot, host: Host, options: DragOptions =
   };
   element.addEventListener('dock-intent', onIntent);
 
-  const drag = createDragCoordinator(host, element, options);
+  const drag = createDragCoordinator(host, element, {
+    ...options,
+    onWindowPending: (pending: WindowPending) => {
+      element.dispatchEvent(new CustomEvent('dock-window-pending', { detail: pending, bubbles: true, composed: true }));
+      options.onWindowPending?.(pending);
+    },
+  });
   const onDrag = (event: Event): void => {
     const detail = (event as CustomEvent<DockDragDetail>).detail;
     if (drag.handle({ phase: detail.phase, session: detail.session, client: detail.client, cancelled: detail.cancelled })) event.preventDefault();

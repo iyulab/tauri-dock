@@ -23,6 +23,24 @@ export interface DragPort {
   dragOver(point: Point, session: DragSession): void;
   dragLeave(): void;
   drop(point: Point, session: DragSession): void;
+  /**
+   * Shows a panel as loading while its new window opens (a `<dock-root>` does: its slot is replaced by a skeleton). Optional:
+   * a port that cannot show it is simply not asked.
+   */
+  setPanelState?(panel: string, state: 'loading' | 'ready'): void;
+}
+
+/**
+ * A panel is on its way into a window of its own, after the user let go of it over no window. `start`: the window is being
+ * opened and the panel is still where it was. `done`: the window is open and the panel is in it. `failed`: the window
+ * could not be opened, or the panel was no longer there to move; the panel stays where it was and `message` says why.
+ */
+export interface WindowPending {
+  readonly phase: 'start' | 'done' | 'failed';
+  readonly panel: string;
+  /** The root of the new window. */
+  readonly root: string;
+  readonly message?: string;
 }
 
 /** What the root element announces while a drag runs (the detail of its `dock-drag` event). */
@@ -37,6 +55,8 @@ export interface DragEvent {
 export interface DragOptions {
   /** Where the new window's top-left corner sits relative to the cursor when a panel is torn off, in physical pixels. */
   readonly tearOffOffset?: Point;
+  /** The panel being torn off changes state (see `WindowPending`); for an app that renders the wait itself. */
+  readonly onWindowPending?: (event: WindowPending) => void;
   /** Something went wrong that nobody is waiting on. Default: an unhandled rejection. */
   readonly onError?: (error: unknown) => void;
 }
@@ -115,20 +135,35 @@ export function createDragCoordinator(host: Host, port: DragPort, options: DragO
     else await tearOff(event.session, point);
   };
 
+  const pending = (event: WindowPending): void => {
+    port.setPanelState?.(event.panel, event.phase === 'start' ? 'loading' : 'ready');
+    try {
+      options.onWindowPending?.(event);
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
   /** Window first: the model does not change until the window exists, and the model never needs undoing. */
   const tearOff = async (session: DragSession, point: Point): Promise<void> => {
     const root = host.newId();
+    const panel = session.panel;
+    pending({ phase: 'start', panel, root });
     try {
       await host.openRootWindow(root, { x: Math.round(point.x - offset.x), y: Math.round(point.y - offset.y) });
     } catch (e) {
+      pending({ phase: 'failed', panel, root, message: e instanceof Error ? e.message : String(e) });
       reportError(e);
       return;
     }
-    const detached = await host.submit({ type: 'detach', panel: session.panel, root, ids: { group: host.newId() } });
+    const detached = await host.submit({ type: 'detach', panel, root, ids: { group: host.newId() } });
     if (!detached.ok) {
       // the panel moved or vanished while the window opened: the window has nothing to show
+      pending({ phase: 'failed', panel, root, message: detached.error.message });
       await transport.destroyWindow(root).catch(reportError);
+      return;
     }
+    pending({ phase: 'done', panel, root });
   };
 
   const pump = async (): Promise<void> => {

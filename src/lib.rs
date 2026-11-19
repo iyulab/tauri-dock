@@ -8,6 +8,7 @@ mod closing;
 mod idle;
 mod native;
 mod persist;
+mod placement;
 mod registry;
 mod sequencer;
 
@@ -232,6 +233,21 @@ async fn open_root_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Share
     };
     let shown = (|| -> tauri::Result<()> {
         if let (Some(x), Some(y)) = (x, y) {
+            // where the pointer let go is the window's corner; keep the whole window inside the usable area of the
+            // monitor that point is on, so that a panel dropped near an edge does not open partly off-screen
+            let areas: Vec<placement::Area> = app
+                .available_monitors()
+                .unwrap_or_default()
+                .iter()
+                .map(|m| {
+                    let a = m.work_area();
+                    (a.position.x, a.position.y, a.size.width, a.size.height)
+                })
+                .collect();
+            let (x, y) = match (window.outer_size(), placement::area_for((x, y), &areas)) {
+                (Ok(size), Some(area)) => placement::clamp_into((x, y), (size.width, size.height), area),
+                _ => (x, y),
+            };
             window.set_position(PhysicalPosition::new(x, y))?;
         }
         window.show()?;

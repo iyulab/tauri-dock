@@ -48,6 +48,24 @@ const monitor = (page: Page) =>
     return { x: m.position.x, y: m.position.y, w: m.size.width, h: m.size.height, scale: m.scaleFactor };
   })()`);
 
+/** The usable area (without taskbar) of the monitor the window is on, in physical pixels. */
+const workArea = (page: Page) =>
+  page.eval<{ x: number; y: number; w: number; h: number }>(`(async () => {
+    const { currentMonitor } = await import('./vendor/tauri-api/window.js');
+    const m = await currentMonitor();
+    return { x: m.workArea.position.x, y: m.workArea.position.y, w: m.workArea.size.width, h: m.workArea.size.height };
+  })()`);
+
+/** The window including its frame, in physical pixels. */
+const outerRect = (page: Page) =>
+  page.eval<{ x: number; y: number; w: number; h: number }>(`(async () => {
+    const { getCurrentWindow } = await import('./vendor/tauri-api/window.js');
+    const win = getCurrentWindow();
+    const p = await win.outerPosition();
+    const s = await win.outerSize();
+    return { x: p.x, y: p.y, w: s.width, h: s.height };
+  })()`);
+
 /** The window of this app that is frontmost at a physical screen point, asked of the plugin. */
 const windowAt = (page: Page, x: number, y: number) =>
   page.eval<{ hit: { label: string; root: string | null } | null }>(`window.__TAURI_INTERNALS__.invoke('plugin:dock|window_at', { x: ${x}, y: ${y} })`).then((r) => r.hit?.label ?? null);
@@ -185,8 +203,14 @@ test('a panel is dragged to another window, torn off into a new one, and the win
     lap('third window converged');
     await third.waitFor(`dock.element.shadowRoot.querySelector('.tab')`, 'the torn-off panel to render');
     assert.deepEqual(await tabs(third), ['Files']);
-    const gThird = await geometry(third);
-    assert.ok(Math.abs(gThird.x - free.x) < 200 * s && Math.abs(gThird.y - free.y) < 200 * s, `the new window appears near where the panel was released (${gThird.x},${gThird.y} vs ${free.x},${free.y})`);
+    // released 300 x 260 px from the corner of the monitor, where a window of the usual size cannot fit: it is moved in
+    // just far enough to lie inside the usable area (monitor without taskbar), not left partly off-screen
+    const area = await workArea(third);
+    const outer = await outerRect(third);
+    lap(`third window at ${outer.x},${outer.y} ${outer.w}x${outer.h} in work area ${area.x},${area.y} ${area.w}x${area.h}`);
+    assert.ok(outer.x >= area.x - 1 && outer.y >= area.y - 1, 'not beyond the left or top of the usable area');
+    assert.ok(outer.x + outer.w <= area.x + area.w + 1 && outer.y + outer.h <= area.y + area.h + 1, 'not beyond the right or bottom of the usable area');
+    assert.ok(Math.abs(outer.x + outer.w - (area.x + area.w)) <= 2 && Math.abs(outer.y + outer.h - (area.y + area.h)) <= 2, 'and no further in than needed: flush with the corner it was released near');
     const titleOf = (page: Page) => page.eval<string>(`(async () => { const { getCurrentWindow } = await import('./vendor/tauri-api/window.js'); return getCurrentWindow().title(); })()`);
     assert.equal(await titleOf(third), await titleOf(main), 'a window for an extra root is titled like the app, not with its root id');
     if (shots) await third.screenshot(join(shots, '6-torn-off.png'));

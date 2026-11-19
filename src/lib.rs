@@ -199,6 +199,62 @@ fn snapshot<R: Runtime>(_app: AppHandle<R>, shared: State<'_, Shared<R>>, seq: u
     Ok(())
 }
 
+/// How long to wait between looks at a window that has just been moved to a monitor of another scale, and how many looks.
+const SETTLE_STEP: Duration = Duration::from_millis(30);
+const SETTLE_LOOKS: usize = 8;
+
+/// The monitors of the screen as placement sees them.
+fn monitors<R: Runtime>(app: &AppHandle<R>) -> Vec<placement::Monitor> {
+    app.available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            let (position, size, work) = (m.position(), m.size(), m.work_area());
+            placement::Monitor {
+                rect: (position.x, position.y, size.width, size.height),
+                work: (work.position.x, work.position.y, work.size.width, work.size.height),
+                scale: m.scale_factor(),
+            }
+        })
+        .collect()
+}
+
+/// Puts a window (still hidden) with its top-left corner at `wanted` in physical pixels of the virtual screen, inside the
+/// usable area of the monitor that point is on. The window was made on whichever monitor the system chose and keeps
+/// that monitor's scale until it is moved: its size is judged at the scale of the monitor it lands on, and where the
+/// scales differ the system may change its size and position as it arrives, so it is looked at again and put back.
+fn put_window<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>, wanted: (i32, i32)) -> tauri::Result<()> {
+    let monitors = monitors(app);
+    let (Ok(size), Ok(scale)) = (window.outer_size(), window.scale_factor()) else {
+        // cannot tell how big the window is: put it where it was asked for
+        return window.set_position(PhysicalPosition::new(wanted.0, wanted.1));
+    };
+    let first = placement::place_dropped(wanted, (size.width, size.height), scale, &monitors).unwrap_or(wanted);
+    window.set_position(PhysicalPosition::new(first.0, first.1))?;
+    let rescaled = placement::monitor_for(wanted, &monitors).is_some_and(|m| (m.scale - scale).abs() > f64::EPSILON);
+    if !rescaled {
+        return Ok(());
+    }
+    let mut settled = 0;
+    for _ in 0..SETTLE_LOOKS {
+        std::thread::sleep(SETTLE_STEP);
+        let (Ok(at), Ok(size)) = (window.outer_position(), window.outer_size()) else { break };
+        match placement::correction(wanted, (at.x, at.y), (size.width, size.height), &monitors) {
+            Some(fix) => {
+                window.set_position(PhysicalPosition::new(fix.0, fix.1))?;
+                settled = 0;
+            }
+            None => {
+                settled += 1;
+                if settled == 2 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Opens a window for `root` and returns its label. A root that already has a window gets no second one: the
 /// existing label is returned. If the window cannot be created nothing is left behind.
 ///
@@ -233,22 +289,7 @@ async fn open_root_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Share
     };
     let shown = (|| -> tauri::Result<()> {
         if let (Some(x), Some(y)) = (x, y) {
-            // where the pointer let go is the window's corner; keep the whole window inside the usable area of the
-            // monitor that point is on, so that a panel dropped near an edge does not open partly off-screen
-            let areas: Vec<placement::Area> = app
-                .available_monitors()
-                .unwrap_or_default()
-                .iter()
-                .map(|m| {
-                    let a = m.work_area();
-                    (a.position.x, a.position.y, a.size.width, a.size.height)
-                })
-                .collect();
-            let (x, y) = match (window.outer_size(), placement::area_for((x, y), &areas)) {
-                (Ok(size), Some(area)) => placement::clamp_into((x, y), (size.width, size.height), area),
-                _ => (x, y),
-            };
-            window.set_position(PhysicalPosition::new(x, y))?;
+            put_window(&app, &window, (x, y))?;
         }
         window.show()?;
         window.set_focus()

@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.dom.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": "dist-js",
+    "rootDir": "guest-js",
+    "declaration": true,
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": [
+    "guest-js"
+  ]
+}

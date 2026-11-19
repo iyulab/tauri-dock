@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>tauri-dock example</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "@iyulab/dock-core": "./vendor/dock-core/index.js",
+        "@iyulab/dock-core/element": "./vendor/dock-core/element/index.js",
+        "@iyulab/tauri-dock": "./vendor/tauri-dock/index.js",
+        "@iyulab/tauri-dock/tauri": "./vendor/tauri-dock/tauri.js",
+        "@iyulab/tauri-dock/element": "./vendor/tauri-dock/attach.js",
+        "@tauri-apps/api/core": "./vendor/tauri-api/core.js",
+        "@tauri-apps/api/event": "./vendor/tauri-api/event.js",
+        "@tauri-apps/api/window": "./vendor/tauri-api/window.js"
+      }
+    }
+  </script>
+  <style>
+    html, body { margin: 0; height: 100%; background: #0f1218; color: #c9d4ea; font: 13px system-ui, sans-serif; }
+    body { display: flex; flex-direction: column; }
+    header { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-bottom: 1px solid #232b3b; }
+    header .who { opacity: .7; font-family: ui-monospace, monospace; }
+    header .seq { margin-left: auto; opacity: .7; font-family: ui-monospace, monospace; }
+    button { background: #1b2433; color: inherit; border: 1px solid #2d3850; border-radius: 4px; padding: 3px 10px; font: inherit; cursor: pointer; }
+    button:hover { background: #243049; }
+    dock-root { flex: 1; min-height: 0; }
+    .content { padding: 14px; }
+    .content b { color: #fff; }
+  </style>
+</head>
+<body>
+  <header>
+    <button id="new-window">New window</button>
+    <span class="who" id="who"></span>
+    <span class="seq" id="seq"></span>
+  </header>
+  <dock-root></dock-root>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

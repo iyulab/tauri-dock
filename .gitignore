@@ -3,3 +3,8 @@ claudedocs/
 
 # spike code uses local absolute paths; keep it out of the public repository
 spikes/
+
+node_modules/
+dist-js/
+target/
+Cargo.lock

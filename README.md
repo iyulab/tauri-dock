@@ -1,1 +1,61 @@
 # tauri-dock
+
+Multi-window layer for [dock-core](https://github.com/iyulab/dock-core): lets several Tauri windows show and edit one docking workspace.
+
+> Work in progress. Nothing here is published yet, and the API will change.
+
+## How it works
+
+Every window keeps its own copy of the workspace and applies to it the same operations in the same order, so the copies stay identical. A window never applies an operation of its own directly:
+
+1. it **submits** the operation to the plugin;
+2. the plugin puts it in one global order and **announces** it to every window, the submitter included;
+3. each window **applies** it when it arrives, with dock-core's deterministic `apply`.
+
+The plugin never looks inside an operation or a snapshot. What an operation means, and whether it is refused, is decided by dock-core in every window alike.
+
+- **Joining**: a window listens first, then asks to join and receives a snapshot (if it has no state) plus the operations after it.
+- **One at a time**: a window submits one operation and waits for it to come back before the next.
+- **Lost announcements**: a window that sees a gap in the order, or never sees its own operation, asks again and catches up.
+- **Windows**: a workspace has one root per window. The plugin opens the window for an extra root and tells everyone when it is ready or gone.
+
+## Use
+
+Rust:
+
+```rust
+tauri::Builder::default()
+    .plugin(tauri_plugin_dock::Builder::new().primary("main").window_url("index.html").build())
+```
+
+Allow the plugin in the capability of every window it can open, for example `"windows": ["main", "dock-*"]` with the permission `dock:default`.
+
+Page (the primary window starts the workspace, any window can join):
+
+```ts
+import { defineDockRoot } from '@iyulab/dock-core/element';
+import { connect } from '@iyulab/tauri-dock/tauri';
+import { attachRoot } from '@iyulab/tauri-dock/element';
+
+defineDockRoot();
+const host = await connect({ initial, root: 'main' });
+attachRoot(document.querySelector('dock-root'), host); // the element shows host.store and its intents are submitted
+```
+
+`host.submit(op)` resolves once the operation has come back in order and been applied, or with the reason the model refused it. `host.store` is dock-core's store: read it and subscribe to it, but change it only through `submit`.
+
+## Develop
+
+```
+cargo test                  # sequencer and window registry
+npm install
+npm run link:dock-core      # until dock-core is published: build and link a local checkout
+npm test                    # window side, against an in-memory sequencer
+npm run typecheck
+```
+
+The example in `examples/basic` is a runnable app: `node examples/basic/scripts/vendor.mjs`, then `cargo build` in `examples/basic/src-tauri`. `npm run e2e` starts it and drives two real windows over the DevTools protocol (Windows/WebView2 only; set `DOCK_EXAMPLE_EXE` if the binary is not under `CARGO_TARGET_DIR` or `target`).
+
+## License
+
+MIT

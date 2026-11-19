@@ -1,0 +1,17 @@
+[package]
+name = "tauri-plugin-dock"
+version = "0.0.0"
+edition = "2021"
+description = "Multi-window layer for dock-core: a global operation order, window lifecycle and snapshot storage for Tauri."
+license = "MIT"
+links = "tauri-plugin-dock"
+publish = false
+
+[dependencies]
+tauri = "2"
+serde = { version = "1", features = ["derive"] }
+# preserve_order: operations and snapshots pass through untouched, key order included (a window iterates objects in key order)
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

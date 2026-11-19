@@ -1,0 +1,8 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = """
+Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots and open
+windows for extra roots.
+"""
+permissions = ["allow-hello", "allow-submit", "allow-snapshot", "allow-open-root-window"]

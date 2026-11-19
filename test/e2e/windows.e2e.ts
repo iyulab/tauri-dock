@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import type { Page } from './support/cdp.ts';
 import { RealMouse } from './support/mouse.ts';
-import { runnable, seqOf, Session, shots, stateOf, tabs } from './support/session.ts';
+import { lap, runnable, seqOf, Session, shots, stateOf, tabs } from './support/session.ts';
 
 /**
  * Windows of the example app, driven with the real mouse: a panel dragged to another window, torn off into a new one,
@@ -116,6 +116,7 @@ async function drag(
 test('a panel is dragged to another window, torn off into a new one, and the window closed', { skip: !runnable && 'needs the built example on Windows', timeout: 180000 }, async () => {
   session = await Session.start();
   const main = await session.window('main');
+  lap('main window joined');
   await main.waitFor(`dock.element.shadowRoot.querySelector('.tab')`, 'the first render');
   const m = await monitor(main);
   const s = m.scale;
@@ -128,12 +129,15 @@ test('a panel is dragged to another window, torn off into a new one, and the win
   };
   await open();
   const second = await session.window('dock-1');
+  lap('second window joined');
   await place(second, m.x + 20 + Math.round(600 * s), m.y + 20, 560, 380);
   await new Promise((resolve) => setTimeout(resolve, 500));
   const gMain = await geometry(main);
   const gSecond = await geometry(second);
+  lap('geometry read');
 
   const mouse = await RealMouse.start();
+  lap('mouse driver ready');
   try {
     /* a drag from one window to another window */
     const tab = await centerOfTab(main, 'Console');
@@ -158,6 +162,7 @@ test('a panel is dragged to another window, torn off into a new one, and the win
       assert.equal(await overlayShown(second), true, 'and moving back shows it again');
     });
     await waitForPanels(main, await second.eval<string>('dock.host.root'), ['console']);
+    lap('drag 1 landed in the second window');
     await converged([main, second]);
     assert.ok(!(await tabs(main)).includes('Console'));
     assert.deepEqual(await tabs(second), ['Console']);
@@ -172,10 +177,12 @@ test('a panel is dragged to another window, torn off into a new one, and the win
     const free = { x: m.x + m.w - Math.round(300 * s), y: m.y + m.h - Math.round(260 * s) };
     await drag(mouse, main, from, free, null);
     const third = await session.window('dock-2');
+    lap('drag 2 opened the third window');
     await third.waitFor(`dock.host.root`, 'its root');
     await waitForPanels(main, await third.eval<string>('dock.host.root'), ['files']);
     await converged([main, second, third]);
     assert.ok(!(await tabs(main)).includes('Files'));
+    lap('third window converged');
     await third.waitFor(`dock.element.shadowRoot.querySelector('.tab')`, 'the torn-off panel to render');
     assert.deepEqual(await tabs(third), ['Files']);
     const gThird = await geometry(third);
@@ -187,7 +194,9 @@ test('a panel is dragged to another window, torn off into a new one, and the win
     /* closing a window brings its panels back to the primary window */
     await third.eval(`(async () => { const { getCurrentWindow } = await import('./vendor/tauri-api/window.js'); await getCurrentWindow().close(); })()`).catch(() => undefined);
     await main.waitFor(`dock.host.transport.rootWindows().then((all) => !all.some((w) => w.label === 'dock-2'))`, 'the window to be gone');
+    lap('third window closed');
     await main.waitFor(`dock.element.shadowRoot.querySelectorAll('.tab').length === 3`, 'the panel to come back');
+    lap('panel came back');
     await converged([main, second]);
     assert.ok((await tabs(main)).includes('Files'), 'the panel came back');
     assert.deepEqual(await session.labels(), ['dock-1', 'main']);

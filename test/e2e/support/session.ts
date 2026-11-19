@@ -56,3 +56,9 @@ export class Session {
 export const stateOf = (page: Page) => page.eval<string>('JSON.stringify(dock.host.store.getState())');
 export const seqOf = (page: Page) => page.eval<number>('dock.host.seq');
 export const tabs = (page: Page) => page.eval<string[]>(`[...dock.element.shadowRoot.querySelectorAll('.tab .label')].map((n) => n.textContent)`);
+
+/** With `DOCK_E2E_TRACE` set, prints how long each step of a test took, so a slow or stuck run can be told apart. */
+const traceFrom = Date.now();
+export const lap = (what: string): void => {
+  if (process.env['DOCK_E2E_TRACE']) console.error(`[e2e +${((Date.now() - traceFrom) / 1000).toFixed(1)}s] ${what}`);
+};

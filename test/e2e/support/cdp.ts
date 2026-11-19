@@ -1,7 +1,8 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 
 /**
  * Drives the windows of a running Tauri app (WebView2 on Windows) over the DevTools protocol: evaluates scripts in
@@ -122,12 +123,26 @@ async function freePort(): Promise<number> {
   });
 }
 
+/**
+ * Ends every process that still uses `dir` as its browser profile. WebView2 keeps its browser processes alive for a
+ * while after the app that started them is gone, and when the app was killed they are orphans that `taskkill /T`
+ * (which follows parent links) can no longer reach.
+ */
+function killProfileUsers(dir: string): void {
+  if (process.platform !== 'win32') return;
+  const script = `Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -like '*${dir.replace(/'/g, "''")}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+  spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: 'ignore' });
+}
+
 export async function launch(exe: string, env: Record<string, string> = {}): Promise<App> {
   if (!existsSync(exe)) throw new Error(`no app at ${exe}; build the example first`);
   const port = await freePort();
+  // a profile of its own: another launch's leftovers (or a crashed run's orphans) cannot keep this one from starting
+  // (the long form of the path: that is how the browser processes show it in their command line, and `tmpdir()` may give the 8.3 one)
+  const profile = realpathSync.native(mkdtempSync(join(tmpdir(), 'tauri-dock-profile-')));
   const child = spawn(exe, [], {
     stdio: 'ignore',
-    env: { ...process.env, ...env, DOCK_EXAMPLE_DEBUG_PORT: String(port) },
+    env: { ...process.env, ...env, DOCK_EXAMPLE_DEBUG_PORT: String(port), DOCK_EXAMPLE_PROFILE_DIR: profile },
   });
   const open: Page[] = [];
   const pages = async (): Promise<PageInfo[]> => {
@@ -161,6 +176,8 @@ export async function launch(exe: string, env: Record<string, string> = {}): Pro
         if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
         else child.kill('SIGKILL');
       }
+      killProfileUsers(profile);
+      rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     },
   };
 }

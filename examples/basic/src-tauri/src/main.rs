@@ -4,6 +4,9 @@ use tauri::{AppHandle, Runtime, WebviewUrl, WebviewWindowBuilder};
 //
 // - DOCK_EXAMPLE_DEBUG_PORT opens the DevTools protocol on that port (WebView2 on Windows), which is how the tests
 //   drive the windows. Every window of an app must be given the same browser arguments.
+// - DOCK_EXAMPLE_PROFILE_DIR gives every window of the app that WebView2 profile directory (Windows) instead of the
+//   app's default one. WebView2 processes that outlive an app keep their profile in use, and a later app with other
+//   browser arguments cannot start in it, so the tests give each launch a profile of its own.
 // - DOCK_EXAMPLE_STATE_FILE keeps the workspace in that file between runs. A real app would use
 //   `Builder::persist("workspace.json")` to keep it in its data directory.
 // - DOCK_EXAMPLE_SNAPSHOT_EVERY asks a window for a snapshot after that many operations.
@@ -11,8 +14,12 @@ use tauri::{AppHandle, Runtime, WebviewUrl, WebviewWindowBuilder};
 // - DOCK_EXAMPLE_GRACE_MS shortens how long a root may be without a window before it is put right.
 #[cfg(windows)]
 fn with_debug_port<'a, R: Runtime>(builder: WebviewWindowBuilder<'a, R, AppHandle<R>>) -> WebviewWindowBuilder<'a, R, AppHandle<R>> {
-    match std::env::var("DOCK_EXAMPLE_DEBUG_PORT") {
+    let builder = match std::env::var("DOCK_EXAMPLE_DEBUG_PORT") {
         Ok(port) => builder.additional_browser_args(&format!("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}")),
+        Err(_) => builder,
+    };
+    match std::env::var("DOCK_EXAMPLE_PROFILE_DIR") {
+        Ok(dir) => builder.data_directory(dir.into()),
         Err(_) => builder,
     }
 }

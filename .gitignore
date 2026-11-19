@@ -1,0 +1,5 @@
+# process records and research notes are not committed to this public repository
+claudedocs/
+
+# spike code uses local absolute paths; keep it out of the public repository
+spikes/

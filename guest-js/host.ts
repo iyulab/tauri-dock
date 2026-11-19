@@ -174,9 +174,15 @@ export interface JoinOptions {
   readonly onError?: (error: unknown) => void;
 }
 
+/**
+ * What a window may do with its workspace: read it and watch it. Every change goes through `Host.submit`, which puts
+ * it in the global order; a change made any other way would touch this window only, and no window could tell.
+ */
+export type WorkspaceView = Pick<Store, 'getState' | 'subscribe'>;
+
 export interface Host {
-  /** The workspace as this window sees it. Change it only through `submit`. */
-  readonly store: Store;
+  /** The workspace as this window sees it. It changes only through `submit`, never by writing to it. */
+  readonly store: WorkspaceView;
   readonly label: string;
   readonly primary: boolean;
   readonly root: string | null;
@@ -381,7 +387,7 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
 
   const stops: Array<() => void> = [];
   const host: Host = {
-    store,
+    store: { getState: store.getState, subscribe: store.subscribe },
     label: hello.label,
     primary: hello.primary,
     root: hello.root,

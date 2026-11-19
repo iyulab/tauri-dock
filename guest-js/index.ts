@@ -14,6 +14,7 @@ export type {
   WindowAtReply,
   WindowEvent,
   WindowHit,
+  WorkspaceView,
 } from './host.ts';
 export { closeRoot, evacuateRoot } from './close.ts';
 export type { CloseResult } from './close.ts';

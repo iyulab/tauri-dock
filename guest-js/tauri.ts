@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { describeInvokeFailure } from './command-error.ts';
 import { joinDock, type Applied, type Host, type HelloReply, type JoinOptions, type RootWindow, type Transport, type WindowAtReply, type WindowEvent } from './host.ts';
 
 const EVENT_APPLIED = 'dock:applied';
@@ -10,25 +11,13 @@ const EVENT_SNAPSHOT_REQUEST = 'dock:snapshot-request';
 const EVENT_WINDOW_READY = 'dock:window-ready';
 const EVENT_WINDOW_CLOSED = 'dock:window-closed';
 
-/** A command of the plugin failed. `code` is the plugin's stable error code. */
-export class DockCommandError extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(`${code}: ${message}`);
-    this.name = 'DockCommandError';
-    this.code = code;
-  }
-}
+export { DockCommandError } from './command-error.ts';
 
 async function call<T>(command: string, args: Record<string, unknown>): Promise<T> {
   try {
     return await invoke<T>(`plugin:dock|${command}`, args);
   } catch (e) {
-    if (typeof e === 'object' && e !== null && 'code' in e && 'message' in e) {
-      throw new DockCommandError(String((e as { code: unknown }).code), String((e as { message: unknown }).message));
-    }
-    throw e;
+    throw describeInvokeFailure(e, getCurrentWindow().label);
   }
 }
 

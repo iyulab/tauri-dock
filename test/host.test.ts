@@ -33,6 +33,20 @@ async function pair(broker = new FakeBroker(), options: JoinOptions = {}) {
   return { broker, main, other };
 }
 
+test('a window can read and watch its workspace but cannot write to it, so no change can bypass the global order', async () => {
+  const { main, other } = await pair();
+  for (const host of [main, other]) {
+    assert.deepEqual(Object.keys(host.store).sort(), ['getState', 'subscribe']);
+  }
+  const seen: number[] = [];
+  const off = other.store.subscribe(() => seen.push(1));
+  assert.equal((await main.submit({ type: 'activate', panel: 'b' })).ok, true);
+  await tick();
+  assert.equal(seen.length, 1, 'a change submitted elsewhere reaches a watcher here');
+  off();
+  assert.equal(state(main), state(other));
+});
+
 test('the primary window starts the workspace and a later window joins it from the snapshot', async () => {
   const broker = new FakeBroker();
   const main = await join(broker.transport('main'), { initial: seed(), root: 'main' });

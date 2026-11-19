@@ -32,7 +32,7 @@ tauri::Builder::default()
     .plugin(tauri_plugin_dock::Builder::new().primary("main").window_url("index.html").build())
 ```
 
-Allow the plugin in the capability of every window it can open, for example `"windows": ["main", "dock-*"]` with the permission `dock:default`.
+Allow the plugin in the capability of every window it can open, for example `"windows": ["main", "dock-*"]` with the permission `dock:default`. Without it the plugin's commands are refused by Tauri; the first call then fails with a `DockCommandError` (code `not-allowed`) that names this fix.
 
 Page (the primary window starts the workspace, any window can join):
 
@@ -48,7 +48,7 @@ attachRoot(document.querySelector('dock-root'), host); // the element shows host
 
 Finding the window under the cursor needs the operating system (windows can overlap), so it is implemented per platform. It works on Windows; elsewhere it reports `unsupported` and a drag is handled inside its own window only.
 
-`host.submit(op)` resolves once the operation has come back in order and been applied, or with the reason the model refused it. `host.store` is dock-core's store: read it and subscribe to it, but change it only through `submit`.
+`host.submit(op)` resolves once the operation has come back in order and been applied, or with the reason the model refused it. `host.store` is a read-only view of the window's workspace (`getState`, `subscribe`); every change goes through `submit`, which puts it in the global order.
 
 ## Develop
 

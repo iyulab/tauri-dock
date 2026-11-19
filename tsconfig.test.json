@@ -3,7 +3,12 @@
   "compilerOptions": {
     "types": [
       "node"
-    ]
+    ],
+    "paths": {
+      "@iyulab/tauri-dock": [
+        "./guest-js/index.ts"
+      ]
+    }
   },
   "include": [
     "guest-js",

@@ -26,6 +26,10 @@ npm install ../dock-core ../tauri-dock   # peer dependencies: @iyulab/dock-core 
 tauri-plugin-dock = { path = "../../tauri-dock" }
 ```
 
+Both paths assume the checkouts sit next to your app (`../dock-core` and `../tauri-dock` from the app, `../../tauri-dock` from `src-tauri`); use the real locations if they do not.
+
+**Which versions go together.** None are paired yet: every package is `0.0.0`, and the peer dependency `@iyulab/dock-core: *` accepts any build, so nothing checks the pair. Use the two checkouts from the same moment (the current `main` of both) and update them together. [CHANGELOG.md](CHANGELOG.md) lists the changes by the day they were made, so the date of your checkout (`git log -1 --format=%cs`) says which entries apply to it.
+
 Both packages build into a folder that is not in the repository: a bundler that says only that it cannot resolve `@iyulab/tauri-dock/tauri` means the package has not been built yet. Every package is `0.0.0`, so a version mismatch is never reported as one: `Cannot find module '@iyulab/dock-core/element'` means the dock-core build is older than the code that uses it, so run `npm run link:dock-core` again. After pulling either repository, rebuild both.
 
 ## A first window
@@ -53,7 +57,7 @@ Capability: Tauri refuses the plugin's commands to a window that has no permissi
 }
 ```
 
-Without `dock:default` the page stays blank and the first call fails with a `DockCommandError` of code `not-allowed` whose message names this fix (Tauri's own text is `dock.hello not allowed. Permissions associated with this command: dock:allow-hello, dock:default`).
+Without `dock:default` the first call fails with a `DockCommandError` of code `not-allowed` whose message names this fix (Tauri's own text is `dock.hello not allowed. Permissions associated with this command: dock:allow-hello, dock:default`). `connect` writes that message into the window, so a window that cannot join does not just stay blank, and rejects with the same error; pass `showFailure: false` to render failures yourself.
 
 Page. Every window runs this same page; the primary window uses `root`, `initial` and `onRestoreError`, the others learn their root from the plugin. The HTML has one `<dock-root>`; panel content is the application's, one node per panel slotted by panel id.
 
@@ -113,6 +117,10 @@ What the user does in the element (dragging a tab or a splitter, the tab's ✕, 
 
 Finding the window under the cursor needs the operating system (windows can overlap), so it is implemented per platform. It works on Windows; elsewhere it reports `unsupported` and a drag is handled inside its own window only.
 
+### Running your app
+
+`tauri dev` (for instance `npm run tauri dev` in a create-tauri-app project) starts your dev server and loads it. A plain `cargo build` makes a development build too, because only `tauri build` turns on Tauri's `custom-protocol` feature. If `tauri.conf.json` sets `build.devUrl` (the create-tauri-app templates do), such a binary loads that address and shows "connection refused" when no dev server is running; with no `devUrl` it loads `frontendDist` instead (the example in `examples/basic` is built that way). For a binary that carries its own pages use `tauri build`, or enable the `custom-protocol` feature of the `tauri` crate yourself.
+
 ## More windows
 
 A workspace has one root per window. A tab dragged out of every window opens a new window where the pointer let go; to do the same from code, add a root, ask the plugin to open its window and move the panel in:
@@ -129,6 +137,8 @@ export async function openInNewWindow(host: Host, panel: string): Promise<void> 
 }
 ```
 
+Opening a window takes a moment. From the release of a torn-off tab until the panel has arrived, `attachRoot` shows the panel as loading in the window it came from (the element's `setPanelState`) and raises `dock-window-pending` on the element, for an app that draws its own wait. `detail` is `{ phase, panel, root, message? }`: `phase` is `start`, then `done`, or `failed` when the window could not be opened or the panel was no longer there, in which case the panel simply stays where it was and `message` says why. Code that opens a window and moves a panel itself, like `openInNewWindow` above, can mark the panel the same way around the call with `element.setPanelState(panel, 'loading')` and `'ready'`.
+
 Everything that moves between windows is data: the panel's id, title and `params`. **Panel content does not move.** The node you slotted for a panel belongs to the window that created it; the window the panel arrives in creates its own node (`syncContent` above does), and text typed or a scroll position set in the first window stays there. If state should follow a panel, keep it in your application, keyed by panel id.
 
 ## What is kept, and what is not
@@ -138,10 +148,25 @@ Everything that moves between windows is data: the panel's id, title and `params
 - **Window position and size are not remembered**: windows reopen at the default size and a default position.
 - Closing a secondary window moves its panels back to the primary window. There is no undo; `onPanelsReturned` lets the app tell the user which panels came back from which window. Closing the primary window ends the app and destroys the others.
 - A file that cannot be used (cut off by a crash, not JSON, from a newer version) is kept next to the stored one as `<file>.rejected`; the app is told through `onRestoreError` and starts from `initial`. Without a callback the error goes to `onError`.
+- **The saved format** is dock-core's workspace with its `version` (there is only version 1 so far) inside the plugin's file. A layout with a `version` the build does not know is refused rather than guessed at, as above; reading an older version is a question that only arises once a second one exists, and a change of version will be listed in [CHANGELOG.md](CHANGELOG.md) as **Breaking**.
 
 ## When something looks wrong
 
 - **A panel is gone**: the tab's ✕ removed it from the workspace. Add it again with an `add-panel` operation.
+- **A tab for a panel the app no longer has**: an update removed a panel, but the layout stored by the last run still lists it. Panel content is yours, so the library cannot know; compare the restored workspace with your own list of panels, once, in the primary window, and remove the others (dock-core's `docs/HOSTS.md` describes the stored-layout side of hosting):
+
+```ts
+import type { Host } from '@iyulab/tauri-dock';
+
+// after an update removed panels: take the ones the app no longer has out of the restored layout (once, in the primary window)
+export async function dropUnknownPanels(host: Host, known: ReadonlySet<string>): Promise<void> {
+  if (!host.primary) return;
+  for (const id of Object.keys(host.store.getState().panels)) {
+    if (!known.has(id)) await host.submit({ type: 'remove-panel', panel: id });
+  }
+}
+```
+
 - **Two windows disagree**: every change must go through `host.submit`; there is no other way to write. Compare `host.fingerprint()` (`{ seq, hash }`) of the windows: the same `seq` must have the same `hash`, and `findDivergence` names the pair that does not. Reloading a window re-joins it and catches it up.
 - **What happened, and who did it**: `onApplied(applied, outcome)` in the options of `connect` is called for every operation the window applies, in the global order; `applied.origin` is the window that submitted it. `host.seq` is the last operation applied.
 - **Back to the default layout**: there is no reset call, because the default is your own list of operations. Remove everything and replay it:
@@ -159,7 +184,7 @@ export async function resetLayout(host: Host, defaults: readonly Op[]): Promise<
 }
 ```
 
-- **The page is blank**: the capability error above, or a `<dock-root>` whose root is not in the workspace (the element then says which root it asked for).
+- **The page shows "could not join the shared workspace"**: read the message; the usual cause is the capability above. **The page is blank**: a `<dock-root>` whose root is not in the workspace (the element then says which root it asked for), or a page that failed before `connect` ran (see the console).
 - **A secondary window will not close**: its page confirms a close request at once; if the page is dead (its renderer crashed) the plugin ends the window after `close_timeout` (5 s) and the primary window takes the panels back.
 
 ## How it works

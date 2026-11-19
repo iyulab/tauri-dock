@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
  */
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const text = (...parts: string[]): string => readFileSync(join(repo, ...parts), 'utf8').replace(/\r\n/g, '\n');
-const SNIPPETS = ['builder.rs', 'capability.json', 'page.ts', 'open-in-new-window.ts', 'reset-layout.ts'];
+const SNIPPETS = ['builder.rs', 'capability.json', 'drop-unknown-panels.ts', 'page.ts', 'open-in-new-window.ts', 'reset-layout.ts'];
 
 test('every file in docs/snippets appears in the README exactly as it is checked', () => {
   const readme = text('README.md');

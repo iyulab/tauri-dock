@@ -7,8 +7,10 @@ use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 // - DOCK_EXAMPLE_PROFILE_DIR gives every window of the app that WebView2 profile directory (Windows) instead of the
 //   app's default one. WebView2 processes that outlive an app keep their profile in use, and a later app with other
 //   browser arguments cannot start in it, so the tests give each launch a profile of its own.
-// - DOCK_EXAMPLE_STATE_FILE keeps the workspace in that file between runs. A real app would use
-//   `Builder::persist("workspace.json")` to keep it in its data directory.
+// - DOCK_EXAMPLE_STATE_FILE keeps the workspace in that file between runs. Without it the example keeps the workspace in
+//   `workspace.json` in its data directory, as a real app would with `Builder::persist("workspace.json")`.
+// - DOCK_EXAMPLE_NO_PERSIST (with no state file) keeps nothing between runs: every start is the default layout. The
+//   end-to-end tests set it so that they neither depend on nor leave behind a layout in the data directory.
 // - DOCK_EXAMPLE_SNAPSHOT_EVERY asks a window for a snapshot after that many operations.
 // - DOCK_EXAMPLE_SNAPSHOT_IDLE_MS asks a window for a snapshot after operations have stopped for that many milliseconds.
 // - DOCK_EXAMPLE_CLOSE_TIMEOUT_MS shortens how long a window for an extra root has to take up a request to close it.
@@ -45,6 +47,9 @@ fn main() {
     let mut dock = tauri_plugin_dock::Builder::new().primary("main").window_url(page.clone()).window(with_debug_port);
     if let Ok(file) = std::env::var("DOCK_EXAMPLE_STATE_FILE") {
         dock = dock.persist_to(file);
+    } else if std::env::var_os("DOCK_EXAMPLE_NO_PERSIST").is_none() {
+        // like a real app: the layout is kept in the app's data directory and the next run starts from it
+        dock = dock.persist("workspace.json");
     }
     if let Some(every) = std::env::var("DOCK_EXAMPLE_SNAPSHOT_EVERY").ok().and_then(|v| v.parse().ok()) {
         dock = dock.snapshot_every(every);

@@ -146,7 +146,9 @@ export async function launch(exe: string, env: Record<string, string> = {}): Pro
   const profile = realpathSync.native(mkdtempSync(join(tmpdir(), 'tauri-dock-profile-')));
   const child = spawn(exe, [], {
     stdio: 'ignore',
-    env: { ...process.env, ...env, DOCK_EXAMPLE_DEBUG_PORT: String(port), DOCK_EXAMPLE_PROFILE_DIR: profile },
+    // the example keeps its layout in the data directory unless told not to: a test starts from the default layout and
+    // leaves nothing there, unless it names a state file of its own
+    env: { DOCK_EXAMPLE_NO_PERSIST: '1', ...process.env, ...env, DOCK_EXAMPLE_DEBUG_PORT: String(port), DOCK_EXAMPLE_PROFILE_DIR: profile },
   });
   const open: Page[] = [];
   const rendererPids = (): number[] => {

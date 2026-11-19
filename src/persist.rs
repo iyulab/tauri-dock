@@ -23,6 +23,20 @@ pub fn save(path: &Path, seq: u64, blob: &Value) -> io::Result<()> {
     fs::rename(&temp, path)
 }
 
+/// Moves a stored workspace that was not used out of the way (to `<file>.rejected`, replacing an earlier one), so that
+/// the next save does not destroy the only copy of a layout the user may still want. Returns where it went.
+pub fn set_aside(path: &Path) -> io::Result<Option<std::path::PathBuf>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".rejected");
+    let aside = std::path::PathBuf::from(aside);
+    let _ = fs::remove_file(&aside);
+    fs::rename(path, &aside)?;
+    Ok(Some(aside))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,6 +68,22 @@ mod tests {
         fs::write(dir.join("shape.json"), r#"{"seq":1}"#).unwrap();
         assert_eq!(load(&dir.join("shape.json")), None);
         assert!(dir.join("garbage.json").exists(), "an unreadable file is left alone");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stored_workspace_that_was_not_used_is_kept_aside_not_overwritten() {
+        let dir = scratch("aside");
+        let path = dir.join("workspace.json");
+        assert_eq!(set_aside(&path).unwrap(), None, "nothing to set aside");
+        save(&path, 0, &json!({ "version": 99 })).unwrap();
+        let aside = set_aside(&path).unwrap().unwrap();
+        assert!(!path.exists());
+        assert_eq!(load(&aside), Some(json!({ "version": 99 })));
+        // a later one replaces the earlier set-aside copy rather than failing
+        save(&path, 0, &json!({ "version": 100 })).unwrap();
+        set_aside(&path).unwrap();
+        assert_eq!(load(&aside), Some(json!({ "version": 100 })));
         let _ = fs::remove_dir_all(&dir);
     }
 

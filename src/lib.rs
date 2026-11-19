@@ -67,6 +67,8 @@ struct Shared<R: Runtime> {
     persist_path: Option<PathBuf>,
     /// The sequence number at which a snapshot was last asked for, so a slow window is not asked again and again.
     requested_at: AtomicU64,
+    /// The stored workspace was loaded from the file and no window has handed in a snapshot since.
+    restored: AtomicBool,
     shutting_down: AtomicBool,
     sequencer: Mutex<Sequencer>,
     registry: Mutex<Registry>,
@@ -164,6 +166,11 @@ fn submit<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State
 fn snapshot<R: Runtime>(_app: AppHandle<R>, shared: State<'_, Shared<R>>, seq: u64, blob: Value) -> Result<()> {
     lock(&shared.sequencer)?.put_snapshot(Snapshot { seq, blob: blob.clone() })?;
     if let Some(path) = &shared.persist_path {
+        // a window that starts over at seq 0 while the stored workspace has not been replaced did not use it: keep the
+        // old file (it may be a layout from a newer version) instead of overwriting the only copy
+        if shared.restored.swap(false, Ordering::SeqCst) && seq == 0 {
+            persist::set_aside(path).map_err(|e| Error::new("persist-failed", e))?;
+        }
         persist::save(path, seq, &blob).map_err(|e| Error::new("persist-failed", e))?;
     }
     Ok(())
@@ -183,8 +190,11 @@ async fn open_root_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Share
         }
     };
     let (w, h) = shared.config.window_size;
+    // a root id is an arbitrary identifier, not something to show: start from the primary window's title (the app can
+    // adjust it with the window hook)
+    let title = app.get_webview_window(&shared.config.primary).and_then(|primary| primary.title().ok()).unwrap_or_default();
     let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(shared.config.window_url.clone().into()))
-        .title(&root)
+        .title(title)
         .inner_size(w, h)
         .visible(false)
         .focused(false);
@@ -405,13 +415,15 @@ impl<R: Runtime> Builder<R> {
                 };
                 // a stored workspace is the state before any operation of this run
                 let mut sequencer = Sequencer::new();
+                let mut restored = false;
                 if let Some(blob) = persist_path.as_deref().and_then(persist::load) {
-                    let _ = sequencer.put_snapshot(Snapshot { seq: 0, blob });
+                    restored = sequencer.put_snapshot(Snapshot { seq: 0, blob }).is_ok();
                 }
                 app.manage(Shared::<R> {
                     config,
                     persist_path,
                     requested_at: AtomicU64::new(0),
+                    restored: AtomicBool::new(restored),
                     shutting_down: AtomicBool::new(false),
                     sequencer: Mutex::new(sequencer),
                     registry: Mutex::new(Registry::new()),

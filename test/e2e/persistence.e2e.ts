@@ -78,5 +78,7 @@ test('the workspace is saved while the app runs and when it closes, and restored
   const main3 = await session.window('main');
   await main3.waitFor(`dock.element.shadowRoot.querySelector('.tab')`, 'the fallback render');
   assert.deepEqual((await tabs(main3)).sort(), ['Console', 'Editor', 'Files', 'Search']);
+  assert.equal(existsSync(`${file}.rejected`), true, 'the stored layout that was not used is kept, not overwritten');
+  assert.deepEqual((JSON.parse(readFileSync(`${file}.rejected`, 'utf8')) as { blob: unknown }).blob, { version: 99 });
   assert.equal(await exitByClosingPrimary(main3), 0);
 });

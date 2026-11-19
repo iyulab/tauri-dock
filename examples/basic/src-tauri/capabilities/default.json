@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The primary window and every window the plugin opens for an extra root. The window geometry permissions let the end-to-end tests arrange windows.",
+  "description": "The primary window and every window the plugin opens for an extra root. The app needs only dock:default and the core defaults; close, destroy and the window geometry permissions are used by the end-to-end tests, which close and arrange windows from the page.",
   "windows": [
     "main",
     "dock-*"

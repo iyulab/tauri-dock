@@ -90,7 +90,14 @@ async function converged(pages: Page[]): Promise<void> {
 }
 
 /** Presses on `from`, drags in small steps to `to` and releases. Both points are checked to be over the app's windows first. */
-async function drag(mouse: RealMouse, probe: Page, from: { x: number; y: number }, to: { x: number; y: number }, mustEndOver: string | null): Promise<void> {
+async function drag(
+  mouse: RealMouse,
+  probe: Page,
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  mustEndOver: string | null,
+  whileHeld?: () => Promise<void>,
+): Promise<void> {
   assert.equal(await windowAt(probe, from.x, from.y), 'main', 'a press must land on the app\'s own window');
   assert.equal(await windowAt(probe, to.x, to.y), mustEndOver);
   await mouse.move(from.x, from.y);
@@ -102,6 +109,7 @@ async function drag(mouse: RealMouse, probe: Page, from: { x: number; y: number 
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   await new Promise((resolve) => setTimeout(resolve, 150));
+  await whileHeld?.();
   await mouse.up();
 }
 
@@ -131,7 +139,24 @@ test('a panel is dragged to another window, torn off into a new one, and the win
     const tab = await centerOfTab(main, 'Console');
     const start = { x: gMain.x + tab.x * gMain.scale, y: gMain.y + tab.y * gMain.scale };
     const over = { x: gSecond.x + (gSecond.w * 0.5), y: gSecond.y + gSecond.h * 0.55 };
-    await drag(mouse, main, start, over, 'dock-1');
+    // while the button is held over the other window, that window shows where the panel would land and this one does not;
+    // moving off every window clears it, and moving back shows it again
+    const overlayShown = (page: Page) => page.eval<boolean>(`getComputedStyle(dock.element.shadowRoot.querySelector('.overlay')).display !== 'none'`);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 250));
+    await drag(mouse, main, start, over, 'dock-1', async () => {
+      await settle();
+      assert.equal(await overlayShown(second), true, 'the window under the cursor shows the drop target');
+      assert.equal(await overlayShown(main), false, 'the window the drag started in does not');
+      if (shots) await second.screenshot(join(shots, '5-overlay-second.png'));
+      const away = { x: m.x + m.w - Math.round(300 * s), y: m.y + m.h - Math.round(260 * s) };
+      assert.equal(await windowAt(main, away.x, away.y), null);
+      await mouse.move(away.x, away.y);
+      await settle();
+      assert.equal(await overlayShown(second), false, 'moving off the window clears the overlay');
+      await mouse.move(over.x, over.y);
+      await settle();
+      assert.equal(await overlayShown(second), true, 'and moving back shows it again');
+    });
     await waitForPanels(main, await second.eval<string>('dock.host.root'), ['console']);
     await converged([main, second]);
     assert.ok(!(await tabs(main)).includes('Console'));
@@ -155,6 +180,8 @@ test('a panel is dragged to another window, torn off into a new one, and the win
     assert.deepEqual(await tabs(third), ['Files']);
     const gThird = await geometry(third);
     assert.ok(Math.abs(gThird.x - free.x) < 200 * s && Math.abs(gThird.y - free.y) < 200 * s, `the new window appears near where the panel was released (${gThird.x},${gThird.y} vs ${free.x},${free.y})`);
+    const titleOf = (page: Page) => page.eval<string>(`(async () => { const { getCurrentWindow } = await import('./vendor/tauri-api/window.js'); return getCurrentWindow().title(); })()`);
+    assert.equal(await titleOf(third), await titleOf(main), 'a window for an extra root is titled like the app, not with its root id');
     if (shots) await third.screenshot(join(shots, '6-torn-off.png'));
 
     /* closing a window brings its panels back to the primary window */

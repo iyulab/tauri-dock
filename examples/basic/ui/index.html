@@ -28,15 +28,23 @@
     dock-root { flex: 1; min-height: 0; }
     .content { padding: 14px; }
     .content b { color: #fff; }
+    header .pending { opacity: .85; }
+    #notice { display: flex; align-items: center; gap: 10px; padding: 6px 10px; background: #2b2412; color: #f0d9a0; border-bottom: 1px solid #4a3d1c; }
+    #notice[hidden], #hint[hidden], #reset-layout[hidden] { display: none; }
+    #hint { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); padding: 6px 12px; border-radius: 4px; background: #243049; color: #dbe6ff; border: 1px solid #3a4a6b; pointer-events: none; z-index: 10; }
   </style>
 </head>
 <body>
   <header>
     <button id="new-window">New window</button>
+    <button id="reset-layout" hidden>Reset layout</button>
+    <span class="pending" id="pending" role="status"></span>
     <span class="who" id="who"></span>
     <span class="seq" id="seq"></span>
   </header>
+  <div id="notice" role="status" hidden><span id="notice-text"></span><button id="notice-dismiss">Dismiss</button></div>
   <dock-root></dock-root>
+  <div id="hint" role="status" hidden>Release over another window to move the panel there. Anywhere else opens it in a new window.</div>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

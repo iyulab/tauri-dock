@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Workspace } from '@iyulab/dock-core';
 import { createDragCoordinator, type DragPort, type DragSession } from '../guest-js/drag.ts';
-import type { JoinOptions, Point, WindowAtReply } from '../guest-js/host.ts';
+import type { JoinOptions, PanelsReturned, Point, WindowAtReply } from '../guest-js/host.ts';
 import { groupsOf } from '../guest-js/tree.ts';
 import { FakeBroker } from './support/fake-broker.ts';
 import { build, counter, join, panelsIn, seed, state, tick } from './support/workspaces.ts';
@@ -25,6 +25,44 @@ test('closing a window moves its groups to the primary window, removes its root 
   assert.equal(main.store.getState().roots['r2'], undefined);
   assert.deepEqual(broker.destroyed, ['r2']);
   assert.equal(state(main), state(second));
+});
+
+test('the primary window is told which panels came back when a window goes away', async () => {
+  const returned: PanelsReturned[] = [];
+  const { main, second } = await windows({ onPanelsReturned: (e) => returned.push(e) });
+  assert.deepEqual(await second.closeRoot(), { ok: true });
+  await tick();
+  assert.equal(returned.length, 1, 'once for the window, not once per group or per window of the app');
+  const [event] = returned;
+  assert.equal(event?.fromRoot, 'r2');
+  assert.equal(event?.intoRoot, 'main');
+  assert.equal(event?.groups.length, 2);
+  assert.deepEqual(event?.panels.map((p) => `${p.id}:${p.title}`).sort(), ['x:X', 'y:Y']);
+  assert.deepEqual(panelsIn(main, 'main').sort(), ['a', 'x', 'y']);
+});
+
+test('a window emptied by the user moving its last panel away returns nothing and causes no notice', async () => {
+  const returned: PanelsReturned[] = [];
+  const { broker, main } = await windows({ onPanelsReturned: (e) => returned.push(e) });
+  await main.submit({ type: 'move-panel', panel: 'x', to: { kind: 'tabs', group: 'g1' } });
+  await main.submit({ type: 'move-panel', panel: 'y', to: { kind: 'tabs', group: 'g1' } });
+  await tick(30);
+  assert.deepEqual(broker.destroyed, ['r2'], 'the window closed itself');
+  assert.deepEqual(returned, []);
+});
+
+test('a notice that throws is reported to onError and changes nothing', async () => {
+  const errors: unknown[] = [];
+  const { main, second } = await windows({
+    onPanelsReturned: () => {
+      throw new Error('the app failed');
+    },
+    onError: (e) => errors.push(e),
+  });
+  assert.deepEqual(await second.closeRoot(), { ok: true });
+  await tick();
+  assert.deepEqual(errors.map((e) => (e as Error).message), ['the app failed']);
+  assert.deepEqual(panelsIn(main, 'main').sort(), ['a', 'x', 'y']);
 });
 
 test('an empty primary root takes the first returning group as its content', async () => {

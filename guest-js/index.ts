@@ -4,6 +4,7 @@ export type {
   Host,
   HelloReply,
   JoinOptions,
+  PanelsReturned,
   Point,
   RootWindow,
   Snapshot,

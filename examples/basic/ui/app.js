@@ -26,10 +26,16 @@ function initialWorkspace() {
 
 const grace = Number(new URLSearchParams(location.search).get('grace'));
 const restoreNotes = [];
+const returned = [];
 const host = await connect({
   initial: initialWorkspace(),
   root: 'main',
   ...(grace > 0 ? { reconcileGraceMs: grace } : {}),
+  // a window went away and its panels came back here: an app would tell the user (this one keeps a record)
+  onPanelsReturned: (event) => {
+    returned.push({ fromRoot: event.fromRoot, panels: event.panels.map((p) => p.title) });
+    console.info(`panels came back from ${event.fromRoot}: ${event.panels.map((p) => p.title).join(', ')}`);
+  },
   onRejected: (op, error) => console.warn(`refused ${op.type}: ${error.message}`),
   // a stored layout that no longer loads becomes the default layout
   onRestoreError: (error) => {
@@ -79,4 +85,4 @@ document.getElementById('new-window').addEventListener('click', async () => {
   if (added.ok) await host.openRootWindow(root);
 });
 
-window.dock = { host, element, restoreNotes };
+window.dock = { host, element, restoreNotes, returned };

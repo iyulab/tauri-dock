@@ -50,5 +50,7 @@ test('a window whose page died is ended by the plugin after the close timeout an
   assert.ok((await tabs(main)).includes('Console'));
   assert.equal(JSON.parse(await stateOf(main)).roots[root], undefined, 'the root of the ended window is gone');
   assert.ok(Date.now() - asked < 10000, 'the panel came back without waiting out the grace period');
+  // and the app was told which panels came back, once
+  assert.deepEqual(await main.eval('dock.returned'), [{ fromRoot: root, panels: ['Console'] }]);
   lap('panel back in the primary window');
 });

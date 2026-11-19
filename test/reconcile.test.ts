@@ -137,6 +137,19 @@ test('a root whose window was reported gone has its content taken back at once, 
   assert.deepEqual(panelsIn(main, 'main').sort(), ['a', 'x', 'y']);
 });
 
+test('the primary window is told when it took the content of a window that vanished', async () => {
+  const broker = new FakeBroker();
+  broker.roots.set('dock-1', 'r2');
+  const seen: string[] = [];
+  const main = await primary(broker, seed(), { reopenWindows: false, onPanelsReturned: (e) => seen.push(`${e.fromRoot}->${e.intoRoot}:${e.panels.map((p) => p.id).sort().join(',')}`) });
+  await tick(20);
+  broker.roots.delete('dock-1');
+  broker.emitWindowEvent({ kind: 'closed', root: 'r2', label: 'dock-1' });
+  await tick(30);
+  assert.deepEqual(seen, ['r2->main:x,y']);
+  assert.deepEqual(panelsIn(main, 'main').sort(), ['a', 'x', 'y']);
+});
+
 test('a window reported closed for a root that is no longer in the workspace changes nothing', async () => {
   const broker = new FakeBroker();
   broker.roots.set('dock-1', 'r2');

@@ -1,7 +1,7 @@
 import { createStore, createWorkspace, parseWorkspace, serialize, type Op, type OpError, type Store, type Workspace } from '@iyulab/dock-core';
 import { closeRoot, type CloseResult } from './close.ts';
 import { reconcileRoots, type Reconciler } from './reconcile.ts';
-import { isEmptyRoot } from './tree.ts';
+import { isEmptyRoot, locateGroup, rootOfPanel } from './tree.ts';
 
 /**
  * The window's side of a workspace shared by several windows.
@@ -140,6 +140,18 @@ export type SubmitError =
 
 export type SubmitResult = { readonly ok: true; readonly seq: number } | { readonly ok: false; readonly error: SubmitError };
 
+/** The content of a window that went away has come back to the primary window. */
+export interface PanelsReturned {
+  /** The root whose window went away (closed by the user, ended by the plugin, or vanished). */
+  readonly fromRoot: string;
+  /** The root of the primary window the panels went to. */
+  readonly intoRoot: string;
+  /** The groups that moved, in the order they moved. */
+  readonly groups: readonly string[];
+  /** The panels that came back, with their titles. */
+  readonly panels: ReadonlyArray<{ readonly id: string; readonly title: string }>;
+}
+
 export interface JoinOptions {
   /** Used only by the primary window, and only if the workspace has not started yet. Defaults to an empty workspace. */
   readonly initial?: Workspace;
@@ -159,6 +171,12 @@ export interface JoinOptions {
    * fail the join. Without this callback the second case is reported to `onError`.
    */
   readonly onRestoreError?: (error: Error) => Workspace | null | undefined;
+  /**
+   * Primary window only: called once the content of a window that went away has come back to the primary window, so the
+   * app can tell the user (the layout there changed under them). There is no undo; the panels are simply back. A window
+   * that was emptied by moving its last panel away returns nothing and causes no call.
+   */
+  readonly onPanelsReturned?: (event: PanelsReturned) => void;
   /** After restoring a workspace, the primary window opens a window for every extra root in it. Default `true`. */
   readonly reopenWindows?: boolean;
   /**
@@ -233,6 +251,9 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
   let closing: Promise<CloseResult> | null = null;
   /** The window has been asked to go away, by its closing policy or because it is orphaned. */
   let leaving = false;
+  /** Primary window: its own root, once known (set after joining), and what has come back from each root so far. */
+  let primaryRootId: string | null = null;
+  const returned = new Map<string, { groups: string[]; panels: Array<{ id: string; title: string }> }>();
 
   let nextClientSeq = 0;
   const queue: Array<{ op: Op; resolve: (r: SubmitResult) => void }> = [];
@@ -267,12 +288,38 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
     transport.submit(clientSeq, job.op).catch((e: unknown) => settle(clientSeq, failure('transport', e instanceof Error ? e.message : String(e))));
   };
 
+  /** Primary window: notes content that moves back from another root, and tells the app when that root is removed. */
+  const watchReturns = (op: Op, before: Workspace, after: Workspace): void => {
+    if (primaryRootId === null || options.onPanelsReturned === undefined) return;
+    if (op.type === 'move-group') {
+      // moving a group empties it and puts its panels in a new group at the destination, so follow the panels
+      const from = locateGroup(before, op.group);
+      const first = from?.panels[0];
+      if (!from || first === undefined || from.root === primaryRootId || rootOfPanel(after, first) !== primaryRootId) return;
+      const entry = returned.get(from.root) ?? { groups: [], panels: [] };
+      entry.groups.push(op.group);
+      for (const id of from.panels) entry.panels.push({ id, title: after.panels[id]?.title ?? id });
+      returned.set(from.root, entry);
+    } else if (op.type === 'remove-root') {
+      const entry = returned.get(op.root);
+      returned.delete(op.root);
+      if (entry === undefined) return;
+      try {
+        options.onPanelsReturned({ fromRoot: op.root, intoRoot: primaryRootId, groups: entry.groups, panels: entry.panels });
+      } catch (e) {
+        reportError(e);
+      }
+    }
+  };
+
   const applyOne = (a: Applied): void => {
     applied = a.seq;
     let refused: OpError | null = null;
     try {
+      const before = store.getState();
       const r = store.dispatch(a.op);
       if (!r.ok) refused = r.error;
+      else watchReturns(a.op, before, store.getState());
     } catch (e) {
       reportError(e);
       // listeners failing leaves the operation applied; anything else means the operation could not be applied at all
@@ -382,6 +429,7 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
     unlisten();
     throw e;
   }
+  primaryRootId = hello.primary ? hello.root : null;
   drain();
   schedulePump();
 

@@ -38,18 +38,51 @@ pub struct Monitor {
     pub work: Area,
     /// Physical pixels per logical pixel.
     pub scale: f64,
+    /// The monitor the system calls the main one.
+    pub primary: bool,
 }
 
 /// The monitor a point belongs to: the one whose whole area contains it, or, when it is on none (a point outside every
 /// monitor), the one whose usable area is nearest.
 pub fn monitor_for(point: (i32, i32), monitors: &[Monitor]) -> Option<Monitor> {
-    let inside = |&(x, y, w, h): &Area| point.0 >= x && point.1 >= y && (point.0 as i64) < x as i64 + w as i64 && (point.1 as i64) < y as i64 + h as i64;
-    if let Some(m) = monitors.iter().find(|m| inside(&m.rect)) {
+    if let Some(m) = monitors.iter().find(|m| contains(m.rect, point)) {
         return Some(*m);
     }
     let works: Vec<Area> = monitors.iter().map(|m| m.work).collect();
     let nearest = area_for(point, &works)?;
     monitors.iter().find(|m| m.work == nearest).copied()
+}
+
+fn contains((x, y, w, h): Area, point: (i32, i32)) -> bool {
+    point.0 >= x && point.1 >= y && (point.0 as i64) < x as i64 + w as i64 && (point.1 as i64) < y as i64 + h as i64
+}
+
+/// The main monitor; the first one when none is marked.
+pub fn primary(monitors: &[Monitor]) -> Option<Monitor> {
+    monitors.iter().find(|m| m.primary).or(monitors.first()).copied()
+}
+
+/// Where a stored window position can be used: only when it still lies on a monitor that is there now. A monitor that has
+/// been unplugged leaves the position meaningless, and the window is then left to the system's default.
+pub fn restorable_position(at: (i32, i32), monitors: &[Monitor]) -> Option<(i32, i32)> {
+    monitors.iter().any(|m| contains(m.rect, at)).then_some(at)
+}
+
+/// The inner size (logical pixels) to give a window so that it fits the usable area of `monitor`, or `None` when it
+/// already does. `outer` and `inner` are its physical sizes at `current_scale`, the scale of the monitor it is on now; what
+/// lies between them is the frame. A window larger than the area is made as large as the area allows, so that no edge is
+/// out of reach.
+pub fn fitted_inner(outer: (u32, u32), inner: (u32, u32), current_scale: f64, monitor: &Monitor) -> Option<(f64, f64)> {
+    let outer_there = rescaled(outer, current_scale, monitor.scale);
+    let (_, _, work_w, work_h) = monitor.work;
+    if outer_there.0 <= work_w && outer_there.1 <= work_h {
+        return None;
+    }
+    let frame = rescaled((outer.0.saturating_sub(inner.0), outer.1.saturating_sub(inner.1)), current_scale, monitor.scale);
+    let inner_there = rescaled(inner, current_scale, monitor.scale);
+    let width = inner_there.0.min(work_w.saturating_sub(frame.0)).max(1);
+    let height = inner_there.1.min(work_h.saturating_sub(frame.1)).max(1);
+    Some((width as f64 / monitor.scale, height as f64 / monitor.scale))
 }
 
 /// A physical size measured at scale `from`, as it comes out at scale `to`. A scale that is not a usable number leaves
@@ -136,8 +169,8 @@ mod tests {
 
     // a 4K monitor at 200 % with a full HD monitor at 100 % on its right: the same window is 918x619 on one and
     // 1836x1238 on the other
-    const HIDPI: Monitor = Monitor { rect: (0, 0, 3840, 2160), work: (0, 0, 3840, 2120), scale: 2.0 };
-    const LODPI: Monitor = Monitor { rect: (3840, 0, 1920, 1080), work: (3840, 0, 1920, 1040), scale: 1.0 };
+    const HIDPI: Monitor = Monitor { rect: (0, 0, 3840, 2160), work: (0, 0, 3840, 2120), scale: 2.0, primary: true };
+    const LODPI: Monitor = Monitor { rect: (3840, 0, 1920, 1080), work: (3840, 0, 1920, 1040), scale: 1.0, primary: false };
 
     #[test]
     fn a_window_made_on_a_dense_monitor_is_sized_for_the_sparse_one_it_is_dropped_on() {
@@ -155,7 +188,7 @@ mod tests {
 
     #[test]
     fn a_window_on_a_monitor_of_the_same_scale_is_placed_as_before() {
-        assert_eq!(place_dropped((1500, 800), (900, 600), 1.0, &[Monitor { rect: (0, 0, 1920, 1080), work: LEFT, scale: 1.0 }]), Some((1020, 440)));
+        assert_eq!(place_dropped((1500, 800), (900, 600), 1.0, &[Monitor { rect: (0, 0, 1920, 1080), work: LEFT, scale: 1.0, primary: true }]), Some((1020, 440)));
     }
 
     #[test]
@@ -185,5 +218,39 @@ mod tests {
         assert_eq!(rescaled((900, 600), 1.5, 1.5), (900, 600));
         assert_eq!(rescaled((900, 600), 0.0, 1.0), (900, 600));
         assert_eq!(rescaled((900, 600), 1.0, f64::NAN), (900, 600));
+    }
+
+    #[test]
+    fn a_stored_position_is_used_only_while_a_monitor_is_still_there() {
+        let monitors = [HIDPI, LODPI];
+        assert_eq!(restorable_position((4000, 100), &monitors), Some((4000, 100)));
+        // the second monitor was unplugged: the position lies on nothing
+        assert_eq!(restorable_position((4000, 100), &[HIDPI]), None);
+        assert_eq!(restorable_position((-32000, -32000), &monitors), None);
+        assert_eq!(restorable_position((0, 0), &[]), None);
+    }
+
+    #[test]
+    fn the_main_monitor_is_the_marked_one_or_else_the_first() {
+        assert_eq!(primary(&[LODPI, HIDPI]), Some(HIDPI));
+        let unmarked = Monitor { primary: false, ..HIDPI };
+        assert_eq!(primary(&[unmarked, LODPI]), Some(unmarked));
+        assert_eq!(primary(&[]), None);
+    }
+
+    #[test]
+    fn a_window_that_fits_the_monitor_it_lands_on_keeps_its_size() {
+        // 1836x1239 outer at 200 % is 918x620 at 100 %: fits the 1920x1040 area
+        assert_eq!(fitted_inner((1836, 1239), (1800, 1200), 2.0, &LODPI), None);
+    }
+
+    #[test]
+    fn a_window_larger_than_the_usable_area_is_shrunk_to_it_frame_included() {
+        // 3000x1500 inner with a 36x39 frame on the 100 % monitor (1920x1040 usable): 1884 wide and 1001 tall inner
+        let size = fitted_inner((3036, 1539), (3000, 1500), 1.0, &LODPI).unwrap();
+        assert_eq!(size, (1884.0, 1001.0));
+        // the same window judged on the 200 % monitor: 6072x3078 outer there, usable 3840x2120, frame 72x78
+        let size = fitted_inner((3036, 1539), (3000, 1500), 1.0, &HIDPI).unwrap();
+        assert_eq!(size, ((3840 - 72) as f64 / 2.0, (2120 - 78) as f64 / 2.0));
     }
 }

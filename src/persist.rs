@@ -1,7 +1,8 @@
 //! Keeping the workspace between runs: one JSON file holding the latest snapshot.
 
+use crate::geometry::{self, Geometry};
 use serde_json::{json, Value};
-use std::{fs, io, path::Path};
+use std::{collections::HashMap, fs, io, path::Path};
 
 /// What the file at the stored path holds.
 #[derive(Debug, PartialEq)]
@@ -33,15 +34,36 @@ pub fn load(path: &Path) -> Stored {
     }
 }
 
-/// Writes the workspace so that a crash while writing leaves the previous file intact.
-pub fn save(path: &Path, seq: u64, blob: &Value) -> io::Result<()> {
+/// The positions and sizes of the windows stored beside the workspace. Whatever cannot be read (no file, an older file
+/// without them, damaged entries) is left out: where a window was is never a reason not to restore the workspace.
+pub fn load_windows(path: &Path) -> HashMap<String, Geometry> {
+    let file: Option<Value> = fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok());
+    file.as_ref().and_then(|file| file.get("windows")).map(geometry::from_json).unwrap_or_default()
+}
+
+/// The window places to start a run with: those in the file at `path`, when the feature is on and a workspace was restored
+/// from it (places next to a workspace that is not used mean nothing).
+pub fn windows_for_run(enabled: bool, path: Option<&Path>, workspace_restored: bool) -> HashMap<String, Geometry> {
+    match path {
+        Some(path) if enabled && workspace_restored => load_windows(path),
+        _ => HashMap::new(),
+    }
+}
+
+/// Writes the workspace so that a crash while writing leaves the previous file intact. `windows` goes into the file as
+/// well when there are any.
+pub fn save(path: &Path, seq: u64, blob: &Value, windows: &[(String, Geometry)]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let mut temp = path.as_os_str().to_owned();
     temp.push(".tmp");
     let temp = std::path::PathBuf::from(temp);
-    fs::write(&temp, serde_json::to_vec_pretty(&json!({ "seq": seq, "blob": blob }))?)?;
+    let mut file = json!({ "seq": seq, "blob": blob });
+    if !windows.is_empty() {
+        file["windows"] = geometry::to_json(windows);
+    }
+    fs::write(&temp, serde_json::to_vec_pretty(&file)?)?;
     fs::rename(&temp, path)
 }
 
@@ -98,7 +120,7 @@ mod tests {
         let dir = scratch("roundtrip");
         let path = dir.join("nested").join("workspace.json");
         let blob: Value = serde_json::from_str(r#"{"version":1,"roots":{"z":{},"a":{}},"panels":{}}"#).unwrap();
-        save(&path, 4, &blob).unwrap();
+        save(&path, 4, &blob, &[]).unwrap();
         let loaded = stored_blob(&path).unwrap();
         assert_eq!(serde_json::to_string(&loaded).unwrap(), serde_json::to_string(&blob).unwrap());
         let _ = fs::remove_dir_all(&dir);
@@ -129,12 +151,12 @@ mod tests {
         let dir = scratch("aside");
         let path = dir.join("workspace.json");
         assert_eq!(set_aside(&path).unwrap(), None, "nothing to set aside");
-        save(&path, 0, &json!({ "version": 99 })).unwrap();
+        save(&path, 0, &json!({ "version": 99 }), &[]).unwrap();
         let aside = set_aside(&path).unwrap().unwrap();
         assert!(!path.exists());
         assert_eq!(stored_blob(&aside), Some(json!({ "version": 99 })));
         // a later one replaces the earlier set-aside copy rather than failing
-        save(&path, 0, &json!({ "version": 100 })).unwrap();
+        save(&path, 0, &json!({ "version": 100 }), &[]).unwrap();
         set_aside(&path).unwrap();
         assert_eq!(stored_blob(&aside), Some(json!({ "version": 100 })));
         let _ = fs::remove_dir_all(&dir);
@@ -153,7 +175,7 @@ mod tests {
         assert!(error.contains("workspace.json.rejected"), "says where the file went: {error}");
         assert!(!path.exists() && dir.join("workspace.json.rejected").exists());
         assert_eq!(restore(&path), (None, None), "the next run starts clean and the file stays kept");
-        save(&path, 3, &json!({ "version": 1 })).unwrap();
+        save(&path, 3, &json!({ "version": 1 }), &[]).unwrap();
         assert_eq!(restore(&path), (Some(json!({ "version": 1 })), None));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -162,10 +184,57 @@ mod tests {
     fn saving_replaces_the_previous_file_and_leaves_no_temporary_one() {
         let dir = scratch("replace");
         let path = dir.join("workspace.json");
-        save(&path, 1, &json!({ "n": 1 })).unwrap();
-        save(&path, 2, &json!({ "n": 2 })).unwrap();
+        save(&path, 1, &json!({ "n": 1 }), &[]).unwrap();
+        save(&path, 2, &json!({ "n": 2 }), &[]).unwrap();
         assert_eq!(stored_blob(&path), Some(json!({ "n": 2 })));
         assert!(!dir.join("workspace.json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_positions_travel_with_the_workspace_and_an_older_file_without_them_still_restores() {
+        let dir = scratch("windows");
+        let path = dir.join("workspace.json");
+        let windows = vec![("root-a".to_owned(), Geometry { x: 3840, y: 12, width: 900.0, height: 600.0 })];
+        save(&path, 5, &json!({ "version": 1 }), &windows).unwrap();
+        assert_eq!(stored_blob(&path), Some(json!({ "version": 1 })), "the workspace is read as before");
+        assert_eq!(load_windows(&path), windows.iter().cloned().collect());
+        // a file written without any (an older build, or no window had been opened): same workspace, no positions
+        save(&path, 6, &json!({ "version": 1 }), &[]).unwrap();
+        assert_eq!(stored_blob(&path), Some(json!({ "version": 1 })));
+        assert!(load_windows(&path).is_empty());
+        assert!(!fs::read_to_string(&path).unwrap().contains("windows"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_window_positions_never_cost_the_workspace() {
+        let dir = scratch("damaged-windows");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("workspace.json");
+        fs::write(&path, r#"{"seq": 2, "blob": {"version": 1}, "windows": "nonsense"}"#).unwrap();
+        assert_eq!(restore(&path), (Some(json!({ "version": 1 })), None));
+        assert!(load_windows(&path).is_empty());
+        fs::write(&path, r#"{"seq": 2, "blob": {"version": 1}, "windows": {"a": {"x": 1, "y": 2, "width": 800, "height": 600}, "b": 5}}"#).unwrap();
+        assert_eq!(restore(&path), (Some(json!({ "version": 1 })), None));
+        assert_eq!(load_windows(&path).keys().collect::<Vec<_>>(), vec!["a"]);
+        // no file, and a file that is not JSON at all: nothing to read
+        assert!(load_windows(&dir.join("nope.json")).is_empty());
+        fs::write(&path, "not json").unwrap();
+        assert!(load_windows(&path).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_places_are_read_at_the_start_of_a_run_only_when_the_feature_is_on_and_the_workspace_was_restored() {
+        let dir = scratch("for-run");
+        let path = dir.join("workspace.json");
+        let windows = vec![("r".to_owned(), Geometry { x: 1, y: 2, width: 800.0, height: 600.0 })];
+        save(&path, 1, &json!({ "version": 1 }), &windows).unwrap();
+        assert_eq!(windows_for_run(true, Some(&path), true).len(), 1);
+        assert!(windows_for_run(false, Some(&path), true).is_empty(), "switched off");
+        assert!(windows_for_run(true, Some(&path), false).is_empty(), "the workspace was not restored from this file");
+        assert!(windows_for_run(true, None, true).is_empty(), "no file");
         let _ = fs::remove_dir_all(&dir);
     }
 }

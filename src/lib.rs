@@ -5,6 +5,7 @@
 //! the windows that show the extra roots of a workspace. It does not interpret operations or snapshots.
 
 mod closing;
+mod geometry;
 mod idle;
 mod native;
 mod persist;
@@ -13,12 +14,14 @@ mod registry;
 mod sequencer;
 
 use closing::Closing;
+use geometry::Geometry;
 use idle::Idle;
 use registry::Registry;
 use sequencer::{CatchUp, Sequencer, Snapshot};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -28,7 +31,7 @@ use std::{
 };
 use tauri::{
     plugin::{Builder as PluginBuilder, TauriPlugin},
-    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, Runtime, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, RunEvent, Runtime, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
 /// Event carrying an ordered operation (`{ seq, origin, clientSeq, op }`) to every window.
@@ -63,6 +66,7 @@ struct Config<R: Runtime> {
     window_hook: Option<WindowHook<R>>,
     exit_with_primary: bool,
     persist: Option<PersistTarget>,
+    restore_geometry: bool,
     snapshot_every: usize,
     snapshot_idle: Duration,
     close_timeout: Duration,
@@ -85,6 +89,9 @@ struct Shared<R: Runtime> {
     shutting_down: AtomicBool,
     sequencer: Mutex<Sequencer>,
     registry: Mutex<Registry>,
+    /// Where the windows for extra roots were last seen (or stored), by root: what the next run restores and what the
+    /// file is written with. An entry goes when its window is closed.
+    geometry: Mutex<HashMap<String, Geometry>>,
 }
 
 /// What a command reports when it fails. `code` is stable and meant for programs; `message` is for people.
@@ -186,7 +193,7 @@ fn submit<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State
 
 /// Stores a snapshot taken by a window at the sequence number it has applied. The first one starts the workspace.
 #[tauri::command]
-fn snapshot<R: Runtime>(_app: AppHandle<R>, shared: State<'_, Shared<R>>, seq: u64, blob: Value) -> Result<()> {
+fn snapshot<R: Runtime>(app: AppHandle<R>, shared: State<'_, Shared<R>>, seq: u64, blob: Value) -> Result<()> {
     lock(&shared.sequencer)?.put_snapshot(Snapshot { seq, blob: blob.clone() })?;
     if let Some(path) = &shared.persist_path {
         // a window that starts over at seq 0 while the stored workspace has not been replaced did not use it: keep the
@@ -194,7 +201,8 @@ fn snapshot<R: Runtime>(_app: AppHandle<R>, shared: State<'_, Shared<R>>, seq: u
         if shared.restored.swap(false, Ordering::SeqCst) && seq == 0 {
             persist::set_aside(path).map_err(|e| Error::new("persist-failed", e))?;
         }
-        persist::save(path, seq, &blob).map_err(|e| Error::new("persist-failed", e))?;
+        let windows = if shared.config.restore_geometry { remember_windows(&app, &shared)? } else { Vec::new() };
+        persist::save(path, seq, &blob, &windows).map_err(|e| Error::new("persist-failed", e))?;
     }
     Ok(())
 }
@@ -205,6 +213,7 @@ const SETTLE_LOOKS: usize = 8;
 
 /// The monitors of the screen as placement sees them.
 fn monitors<R: Runtime>(app: &AppHandle<R>) -> Vec<placement::Monitor> {
+    let main = app.primary_monitor().ok().flatten().map(|m| (*m.position(), *m.size()));
     app.available_monitors()
         .unwrap_or_default()
         .iter()
@@ -214,22 +223,29 @@ fn monitors<R: Runtime>(app: &AppHandle<R>) -> Vec<placement::Monitor> {
                 rect: (position.x, position.y, size.width, size.height),
                 work: (work.position.x, work.position.y, work.size.width, work.size.height),
                 scale: m.scale_factor(),
+                primary: main.is_some_and(|(at, extent)| at == *position && extent == *size),
             }
         })
         .collect()
 }
 
-/// Puts a window (still hidden) with its top-left corner at `wanted` in physical pixels of the virtual screen, inside the
-/// usable area of the monitor that point is on. The window was made on whichever monitor the system chose and keeps
-/// that monitor's scale until it is moved: its size is judged at the scale of the monitor it lands on, and where the
-/// scales differ the system may change its size and position as it arrives, so it is looked at again and put back.
-fn put_window<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>, wanted: (i32, i32)) -> tauri::Result<()> {
+/// Puts a window (still hidden) inside the usable area of a monitor: with its top-left corner at `wanted` (physical
+/// pixels of the virtual screen) on the monitor that point is on, or, without one, on the main monitor where the system
+/// put it. A window larger than that area is made smaller. The window was made on whichever monitor the system chose and
+/// keeps that monitor's scale until it is moved: its size is judged at the scale of the monitor it lands on, and where
+/// the scales differ the system may change its size and position as it arrives, so it is looked at again and put back.
+fn put_window<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>, wanted: Option<(i32, i32)>) -> tauri::Result<()> {
     let monitors = monitors(app);
-    let (Ok(size), Ok(scale)) = (window.outer_size(), window.scale_factor()) else {
+    let (Ok(outer), Ok(inner), Ok(scale)) = (window.outer_size(), window.inner_size(), window.scale_factor()) else {
         // cannot tell how big the window is: put it where it was asked for
-        return window.set_position(PhysicalPosition::new(wanted.0, wanted.1));
+        return wanted.map_or(Ok(()), |(x, y)| window.set_position(PhysicalPosition::new(x, y)));
     };
-    let first = placement::place_dropped(wanted, (size.width, size.height), scale, &monitors).unwrap_or(wanted);
+    let target = wanted.and_then(|at| placement::monitor_for(at, &monitors)).or_else(|| placement::primary(&monitors));
+    if let Some((width, height)) = target.and_then(|m| placement::fitted_inner((outer.width, outer.height), (inner.width, inner.height), scale, &m)) {
+        window.set_size(LogicalSize::new(width, height))?;
+    }
+    let Some(wanted) = wanted else { return Ok(()) };
+    let first = placement::place_dropped(wanted, (outer.width, outer.height), scale, &monitors).unwrap_or(wanted);
     window.set_position(PhysicalPosition::new(first.0, first.1))?;
     let rescaled = placement::monitor_for(wanted, &monitors).is_some_and(|m| (m.scale - scale).abs() > f64::EPSILON);
     if !rescaled {
@@ -255,6 +271,24 @@ fn put_window<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>, wanted:
     Ok(())
 }
 
+/// Where a window of the app is now, for storing: `None` while it is minimized, maximized or full screen (what it would
+/// report then is not where the user put it).
+fn read_geometry<R: Runtime>(window: &WebviewWindow<R>) -> Option<Geometry> {
+    if window.is_minimized().ok()? || window.is_maximized().ok()? || window.is_fullscreen().ok()? {
+        return None;
+    }
+    let (at, inner, scale) = (window.outer_position().ok()?, window.inner_size().ok()?, window.scale_factor().ok()?);
+    (scale.is_finite() && scale > 0.0).then(|| Geometry { x: at.x, y: at.y, width: inner.width as f64 / scale, height: inner.height as f64 / scale })
+}
+
+/// The windows for extra roots as they are now, with the ones that could not be read (or are not open yet) as they were
+/// last known, in the order of their roots.
+fn remember_windows<R: Runtime>(app: &AppHandle<R>, shared: &Shared<R>) -> Result<Vec<(String, Geometry)>> {
+    let open: Vec<(String, String)> = lock(&shared.registry)?.entries().into_iter().filter(|(label, _)| *label != shared.config.primary).collect();
+    let seen = open.into_iter().map(|(label, root)| (root, app.get_webview_window(&label).as_ref().and_then(read_geometry))).collect();
+    Ok(geometry::merge(&mut *lock(&shared.geometry)?, seen))
+}
+
 /// Opens a window for `root` and returns its label. A root that already has a window gets no second one: the
 /// existing label is returned. If the window cannot be created nothing is left behind.
 ///
@@ -268,7 +302,10 @@ async fn open_root_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Share
             None => return Ok(registry.label_of(&root).unwrap_or_default().to_owned()),
         }
     };
-    let (w, h) = shared.config.window_size;
+    // with no place asked for, a window comes back where it was last stored for its root
+    let known = lock(&shared.geometry)?.get(&root).copied();
+    let restoring = geometry::for_restore(shared.config.restore_geometry, shared.persist_path.is_some(), x.is_some(), known);
+    let (w, h) = restoring.map_or(shared.config.window_size, |g| (g.width, g.height));
     // a root id is an arbitrary identifier, not something to show: start from the primary window's title (the app can
     // adjust it with the window hook)
     let title = app.get_webview_window(&shared.config.primary).and_then(|primary| primary.title().ok()).unwrap_or_default();
@@ -288,8 +325,12 @@ async fn open_root_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Share
         }
     };
     let shown = (|| -> tauri::Result<()> {
-        if let (Some(x), Some(y)) = (x, y) {
-            put_window(&app, &window, (x, y))?;
+        match (x, y, restoring) {
+            (Some(x), Some(y), _) => put_window(&app, &window, Some((x, y)))?,
+            // the stored place only where a monitor still is: a window of an unplugged monitor opens where the system puts
+            // it, at its stored size
+            (_, _, Some(g)) => put_window(&app, &window, placement::restorable_position((g.x, g.y), &monitors(&app)))?,
+            _ => {}
         }
         window.show()?;
         window.set_focus()
@@ -404,6 +445,7 @@ pub struct Builder<R: Runtime = tauri::Wry> {
     window_hook: Option<WindowHook<R>>,
     exit_with_primary: bool,
     persist: Option<PersistTarget>,
+    restore_geometry: bool,
     snapshot_every: usize,
     snapshot_idle: Duration,
     close_timeout: Duration,
@@ -418,6 +460,7 @@ impl<R: Runtime> Default for Builder<R> {
             window_hook: None,
             exit_with_primary: true,
             persist: None,
+            restore_geometry: true,
             snapshot_every: 256,
             snapshot_idle: Duration::from_secs(2),
             close_timeout: Duration::from_secs(5),
@@ -479,6 +522,17 @@ impl<R: Runtime> Builder<R> {
         self
     }
 
+    /// With `persist`: whether the windows for extra roots come back at the position and size they had. Their places are
+    /// stored in the same file whenever it is written and, on the next run, each window opens where its root was last seen;
+    /// a position on a monitor that is no longer there is dropped (the window opens where the system puts it, at its stored
+    /// size) and a window too big for its monitor is made smaller. The primary window is the app's own and is not
+    /// included. With `false` nothing is stored or used and the windows open at the default place and size. Defaults to
+    /// `true`.
+    pub fn restore_window_geometry(mut self, restore: bool) -> Self {
+        self.restore_geometry = restore;
+        self
+    }
+
     /// Asks a window for a snapshot once this many operations have piled up after the last one. `0` never asks.
     /// Defaults to 256.
     pub fn snapshot_every(mut self, operations: usize) -> Self {
@@ -513,6 +567,7 @@ impl<R: Runtime> Builder<R> {
             window_hook: self.window_hook,
             exit_with_primary: self.exit_with_primary,
             persist: self.persist,
+            restore_geometry: self.restore_geometry,
             snapshot_every: self.snapshot_every,
             snapshot_idle: self.snapshot_idle,
             close_timeout: self.close_timeout,
@@ -528,6 +583,8 @@ impl<R: Runtime> Builder<R> {
                 // a stored workspace is the state before any operation of this run
                 let mut sequencer = Sequencer::new();
                 let (stored, restore_error) = persist_path.as_deref().map(persist::restore).unwrap_or((None, None));
+                // where the windows were is only worth anything next to a workspace that is restored
+                let geometry = persist::windows_for_run(config.restore_geometry, persist_path.as_deref(), stored.is_some());
                 let restored = match stored {
                     Some(blob) => sequencer.put_snapshot(Snapshot { seq: 0, blob }).is_ok(),
                     None => false,
@@ -543,6 +600,7 @@ impl<R: Runtime> Builder<R> {
                     shutting_down: AtomicBool::new(false),
                     sequencer: Mutex::new(sequencer),
                     registry: Mutex::new(Registry::new()),
+                    geometry: Mutex::new(geometry),
                 });
                 // asks for a snapshot whenever operations have stopped coming for `snapshot_idle`
                 let app = app.clone();
@@ -608,6 +666,11 @@ impl<R: Runtime> Builder<R> {
                     WindowEvent::Destroyed => {
                         shared.closing.settle(label);
                         let root = shared.registry.lock().ok().and_then(|mut r| r.release(label));
+                        if let Some(root) = &root {
+                            if let Ok(mut known) = shared.geometry.lock() {
+                                known.remove(root);
+                            }
+                        }
                         if let Some(root) = root {
                             let _ = app.emit(EVENT_WINDOW_CLOSED, serde_json::json!({ "root": root, "label": label }));
                         }

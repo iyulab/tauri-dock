@@ -2,7 +2,7 @@
 
 Multi-window layer for [dock-core](https://github.com/iyulab/dock-core): lets several Tauri windows show and edit one docking workspace.
 
-> Work in progress. Nothing here is published yet, and the API will change.
+> Work in progress. Nothing here is published yet. See [Stability](#stability) and [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
 
@@ -199,6 +199,10 @@ second.close();
 ```
 
 Call `close()` when a test is done. The host's timers do not keep a Node process alive, so a test that fails before reaching `close()` ends promptly instead of stalling the runner. The broker can also hold, drop and interleave announcements (`hold`, `release`, `dropAnnouncement`, `inject`) to reproduce a slow window or a lost message.
+
+## Stability
+
+Every package is `0.0.0`. Anything may change without a deprecation period: the operations the plugin carries (they are dock-core's), the plugin's commands and events, the options of `connect` and `Builder`, the `Transport` interface that custom transports implement, and the exports of `@iyulab/tauri-dock/testing`. [CHANGELOG.md](CHANGELOG.md) lists each change a consumer has to follow, marked **Breaking**. What is meant to stay: the principle (one global order, every window applies the same operations), and the check on a stored layout: its `version` is checked, and a layout from a newer version is refused and kept aside as `<file>.rejected` rather than misread.
 
 ## Develop
 

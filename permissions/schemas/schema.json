@@ -295,6 +295,18 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the destroy_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-destroy-window",
+          "markdownDescription": "Enables the destroy_window command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the destroy_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-destroy-window",
+          "markdownDescription": "Denies the destroy_window command without any pre-configured scope."
+        },
+        {
           "description": "Enables the hello command without any pre-configured scope.",
           "type": "string",
           "const": "allow-hello",
@@ -307,6 +319,18 @@
           "markdownDescription": "Denies the hello command without any pre-configured scope."
         },
         {
+          "description": "Enables the list_root_windows command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-root-windows",
+          "markdownDescription": "Enables the list_root_windows command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_root_windows command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-root-windows",
+          "markdownDescription": "Denies the list_root_windows command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_root_window command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-root-window",
@@ -317,6 +341,18 @@
           "type": "string",
           "const": "deny-open-root-window",
           "markdownDescription": "Denies the open_root_window command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the relay command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-relay",
+          "markdownDescription": "Enables the relay command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the relay command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-relay",
+          "markdownDescription": "Denies the relay command without any pre-configured scope."
         },
         {
           "description": "Enables the snapshot command without any pre-configured scope.",
@@ -343,10 +379,22 @@
           "markdownDescription": "Denies the submit command without any pre-configured scope."
         },
         {
-          "description": "Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots and open\nwindows for extra roots.\n\n#### This default permission set includes:\n\n- `allow-hello`\n- `allow-submit`\n- `allow-snapshot`\n- `allow-open-root-window`",
+          "description": "Enables the window_at command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-window-at",
+          "markdownDescription": "Enables the window_at command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the window_at command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-window-at",
+          "markdownDescription": "Denies the window_at command without any pre-configured scope."
+        },
+        {
+          "description": "Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, open and\ndestroy windows for extra roots, find the window under the cursor and relay drag feedback between windows.\n\n#### This default permission set includes:\n\n- `allow-hello`\n- `allow-submit`\n- `allow-snapshot`\n- `allow-open-root-window`\n- `allow-window-at`\n- `allow-relay`\n- `allow-list-root-windows`\n- `allow-destroy-window`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots and open\nwindows for extra roots.\n\n#### This default permission set includes:\n\n- `allow-hello`\n- `allow-submit`\n- `allow-snapshot`\n- `allow-open-root-window`"
+          "markdownDescription": "Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, open and\ndestroy windows for extra roots, find the window under the cursor and relay drag feedback between windows.\n\n#### This default permission set includes:\n\n- `allow-hello`\n- `allow-submit`\n- `allow-snapshot`\n- `allow-open-root-window`\n- `allow-window-at`\n- `allow-relay`\n- `allow-list-root-windows`\n- `allow-destroy-window`"
         }
       ]
     }

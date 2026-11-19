@@ -1,9 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { joinDock, type Applied, type Host, type HelloReply, type JoinOptions, type Transport } from './host.ts';
+import { joinDock, type Applied, type Host, type HelloReply, type JoinOptions, type RootWindow, type Transport, type WindowAtReply } from './host.ts';
 
 const EVENT_APPLIED = 'dock:applied';
+const EVENT_RELAY = 'dock:relay';
+const EVENT_SHUTDOWN = 'dock:shutdown';
 
 /** A command of the plugin failed. `code` is the plugin's stable error code. */
 export class DockCommandError extends Error {
@@ -36,6 +38,18 @@ export function tauriTransport(): Transport {
     submit: (clientSeq, op) => call<number>('submit', { clientSeq, op }),
     snapshot: (seq, blob) => call<void>('snapshot', { seq, blob }),
     openRootWindow: (root, at) => call<string>('open_root_window', { root, x: at?.x ?? null, y: at?.y ?? null }),
+    destroyWindow: (root) => call<boolean>('destroy_window', { root }),
+    rootWindows: () => call<RootWindow[]>('list_root_windows', {}),
+    windowAt: () => call<WindowAtReply>('window_at', { x: null, y: null }),
+    relay: (label, message) => call<void>('relay', { label, message }),
+    onRelay: (handler) => listen<unknown>(EVENT_RELAY, (event) => handler(event.payload)),
+    onCloseRequested: (handler) =>
+      getCurrentWindow().onCloseRequested(async (event) => {
+        // keep the window open until the handler has decided: it destroys the window itself when it should go
+        event.preventDefault();
+        await handler();
+      }),
+    onShutdown: (handler) => listen(EVENT_SHUTDOWN, () => handler()),
   };
 }
 

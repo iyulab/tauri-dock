@@ -1,7 +1,7 @@
 ## Default Permission
 
-Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots and open
-windows for extra roots.
+Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, open and
+destroy windows for extra roots, find the window under the cursor and relay drag feedback between windows.
 
 #### This default permission set includes the following:
 
@@ -9,6 +9,10 @@ windows for extra roots.
 - `allow-submit`
 - `allow-snapshot`
 - `allow-open-root-window`
+- `allow-window-at`
+- `allow-relay`
+- `allow-list-root-windows`
+- `allow-destroy-window`
 
 ## Permission Table
 
@@ -18,6 +22,32 @@ windows for extra roots.
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`dock:allow-destroy-window`
+
+</td>
+<td>
+
+Enables the destroy_window command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dock:deny-destroy-window`
+
+</td>
+<td>
+
+Denies the destroy_window command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>
@@ -48,6 +78,32 @@ Denies the hello command without any pre-configured scope.
 <tr>
 <td>
 
+`dock:allow-list-root-windows`
+
+</td>
+<td>
+
+Enables the list_root_windows command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dock:deny-list-root-windows`
+
+</td>
+<td>
+
+Denies the list_root_windows command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `dock:allow-open-root-window`
 
 </td>
@@ -67,6 +123,32 @@ Enables the open_root_window command without any pre-configured scope.
 <td>
 
 Denies the open_root_window command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dock:allow-relay`
+
+</td>
+<td>
+
+Enables the relay command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dock:deny-relay`
+
+</td>
+<td>
+
+Denies the relay command without any pre-configured scope.
 
 </td>
 </tr>
@@ -119,6 +201,32 @@ Enables the submit command without any pre-configured scope.
 <td>
 
 Denies the submit command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dock:allow-window-at`
+
+</td>
+<td>
+
+Enables the window_at command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dock:deny-window-at`
+
+</td>
+<td>
+
+Denies the window_at command without any pre-configured scope.
 
 </td>
 </tr>

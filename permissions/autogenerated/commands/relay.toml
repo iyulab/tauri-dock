@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-relay"
+description = "Enables the relay command without any pre-configured scope."
+commands.allow = ["relay"]
+
+[[permission]]
+identifier = "deny-relay"
+description = "Denies the relay command without any pre-configured scope."
+commands.deny = ["relay"]

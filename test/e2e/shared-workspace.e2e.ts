@@ -1,49 +1,15 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { launch, type App, type Page } from './support/cdp.ts';
+import type { Page } from './support/cdp.ts';
+import { runnable, seqOf, Session, shots, stateOf, tabs } from './support/session.ts';
 
 /**
  * The example app, started for real: two windows share one workspace through the plugin. Run with `npm run e2e`
  * after building the example (`examples/basic`). Skipped where the app is not built or the platform is not Windows.
  */
 
-const exe = process.env['DOCK_EXAMPLE_EXE'] ?? join(process.env['CARGO_TARGET_DIR'] ?? 'target', 'debug', 'dock-basic-example.exe');
-const shots = process.env['DOCK_E2E_SHOTS'];
-const runnable = process.platform === 'win32' && existsSync(exe);
-
-let started: App | undefined;
-const running = (): App => {
-  if (!started) throw new Error('the app is not running');
-  return started;
-};
-const windows = new Map<string, Page>();
-const seen = new Set<string>();
-
-async function windowNamed(label: string, timeoutMs = 20000): Promise<Page> {
-  const known = windows.get(label);
-  if (known) return known;
-  const end = Date.now() + timeoutMs;
-  while (Date.now() < end) {
-    for (const info of await running().pages()) {
-      if (seen.has(info.id)) continue;
-      const page = await running().page((p) => p.id === info.id, label);
-      const name = await page.eval<string | null>('window.dock?.host?.label ?? null').catch(() => null);
-      if (name === null) continue; // not ready yet: look again next round
-      seen.add(info.id);
-      windows.set(name, page);
-      if (name === label) return page;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error(`no window ${label}`);
-}
-
-const stateOf = (page: Page) => page.eval<string>('JSON.stringify(dock.host.store.getState())');
-const seqOf = (page: Page) => page.eval<number>('dock.host.seq');
-const tabs = (page: Page) =>
-  page.eval<string[]>(`[...dock.element.shadowRoot.querySelectorAll('.tab .label')].map((n) => n.textContent)`);
+let session: Session | undefined;
 
 async function converged(pages: Page[], seq: number): Promise<void> {
   for (const page of pages) await page.waitFor(`dock.host.seq === ${seq}`, `seq ${seq}`);
@@ -52,13 +18,12 @@ async function converged(pages: Page[], seq: number): Promise<void> {
 }
 
 after(() => {
-  for (const page of windows.values()) page.close();
-  started?.stop();
+  session?.stop();
 });
 
 test('two windows share one workspace', { skip: !runnable && 'needs the built example on Windows', timeout: 120000 }, async () => {
-  started = await launch(exe);
-  const main = await windowNamed('main');
+  session = await Session.start();
+  const main = await session.window('main');
   await main.waitFor(`dock.element.shadowRoot.querySelector('.tab')`, 'the first render');
   assert.equal(await seqOf(main), 0);
   assert.deepEqual((await tabs(main)).sort(), ['Console', 'Editor', 'Files', 'Search']);
@@ -67,7 +32,7 @@ test('two windows share one workspace', { skip: !runnable && 'needs the built ex
   // a window is opened by a real click, and joins with the workspace as it is
   const button = await main.eval<{ x: number; y: number }>(`(() => { const r = document.getElementById('new-window').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
   await main.click(button.x, button.y);
-  const second = await windowNamed('dock-1');
+  const second = await session.window('dock-1');
   await second.waitFor('dock.host.root', 'its root');
   const root = await second.eval<string>('dock.host.root');
   assert.notEqual(root, 'main');

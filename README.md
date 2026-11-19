@@ -18,6 +18,8 @@ The plugin never looks inside an operation or a snapshot. What an operation mean
 - **One at a time**: a window submits one operation and waits for it to come back before the next.
 - **Lost announcements**: a window that sees a gap in the order, or never sees its own operation, asks again and catches up.
 - **Windows**: a workspace has one root per window. The plugin opens the window for an extra root and tells everyone when it is ready or gone.
+- **Dragging between windows**: while a button is held only the window that started the drag sees the pointer, so that window asks the plugin which window is under the cursor and tells it what to show (an overlay, then the drop). A drop is committed by the window that receives it, as an ordinary operation. Released over no window of the app, the panel is torn off into a new window: the window is opened first, then one `detach` operation moves the panel, so the workspace never has to be undone if opening fails.
+- **Closing**: closing a secondary window moves its groups back to the primary window (as one operation at a time, so a refusal leaves a consistent state and the window open), removes its root and destroys it. A window whose last panel is moved away closes itself. Closing the primary window ends the app: the other windows are destroyed and the app exits.
 
 ## Use
 
@@ -41,6 +43,8 @@ defineDockRoot();
 const host = await connect({ initial, root: 'main' });
 attachRoot(document.querySelector('dock-root'), host); // the element shows host.store and its intents are submitted
 ```
+
+Finding the window under the cursor needs the operating system (windows can overlap), so it is implemented per platform. It works on Windows; elsewhere it reports `unsupported` and a drag is handled inside its own window only.
 
 `host.submit(op)` resolves once the operation has come back in order and been applied, or with the reason the model refused it. `host.store` is dock-core's store: read it and subscribe to it, but change it only through `submit`.
 

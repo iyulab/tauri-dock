@@ -45,6 +45,13 @@ impl Registry {
     pub fn release(&mut self, label: &str) -> Option<String> {
         self.roots.remove(label)
     }
+
+    /// Every window that shows a root, with that root, ordered by label.
+    pub fn entries(&self) -> Vec<(String, String)> {
+        let mut all: Vec<_> = self.roots.iter().map(|(label, root)| (label.clone(), root.clone())).collect();
+        all.sort();
+        all
+    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,6 @@
 import { createStore, createWorkspace, parseWorkspace, serialize, type Op, type OpError, type Store, type Workspace } from '@iyulab/dock-core';
+import { closeRoot, type CloseResult } from './close.ts';
+import { isEmptyRoot } from './tree.ts';
 
 /**
  * The window's side of a workspace shared by several windows.
@@ -10,6 +12,7 @@ import { createStore, createWorkspace, parseWorkspace, serialize, type Op, type 
 
 declare function setTimeout(handler: () => void, ms: number): unknown;
 declare function clearTimeout(id: unknown): void;
+declare const crypto: { randomUUID(): string };
 
 /** An operation that has been put in the global order. */
 export interface Applied {
@@ -40,7 +43,34 @@ export interface HelloReply {
   readonly primary: boolean;
   /** The root this window shows, if it is known. */
   readonly root: string | null;
+  /** The root of the primary window: where the content of a closing window goes back to. */
+  readonly primaryRoot: string | null;
   readonly sync: SyncReply;
+}
+
+export interface Point {
+  readonly x: number;
+  readonly y: number;
+}
+
+/** A window of the app that is under a screen point. */
+export interface WindowHit {
+  readonly label: string;
+  /** The root the window shows, or `null` for a window of the app that shows none. */
+  readonly root: string | null;
+  /** The point in that window's viewport, in CSS pixels. */
+  readonly client: Point;
+}
+
+export interface WindowAtReply {
+  /** The screen point that was asked about, in physical pixels. */
+  readonly point: Point;
+  readonly hit: WindowHit | null;
+}
+
+export interface RootWindow {
+  readonly label: string;
+  readonly root: string;
 }
 
 /** The connection to the sequencer. The Tauri implementation is in `./tauri`; tests use an in-memory one. */
@@ -58,7 +88,25 @@ export interface Transport {
   submit(clientSeq: number, op: Op): Promise<number>;
   snapshot(seq: number, blob: unknown): Promise<void>;
   /** Opens a window for `root`; resolves with its label. `at` is its outer position in physical screen pixels. */
-  openRootWindow(root: string, at?: { readonly x: number; readonly y: number }): Promise<string>;
+  openRootWindow(root: string, at?: Point): Promise<string>;
+  /** Destroys the window that shows `root`. Resolves with whether there was one. */
+  destroyWindow(root: string): Promise<boolean>;
+  rootWindows(): Promise<readonly RootWindow[]>;
+  /**
+   * Which window of the app is frontmost under the cursor. Rejects with `code: 'unsupported'` on a platform where the
+   * system cannot be asked; dragging between windows is then not available.
+   */
+  windowAt(): Promise<WindowAtReply>;
+  /** Sends a message to another window. Not ordered, may be dropped: for drag feedback only. */
+  relay(label: string, message: unknown): Promise<void>;
+  onRelay(handler: (message: unknown) => void): Promise<() => void>;
+  /**
+   * The user asked to close this window (the close button). The window stays open until the handler has run: closing is
+   * the handler's decision, taken by destroying the window.
+   */
+  onCloseRequested(handler: () => Promise<void>): Promise<() => void>;
+  /** The app is closing: windows stop reconciling and running closing policies. */
+  onShutdown(handler: () => void): Promise<() => void>;
 }
 
 export type SubmitError =
@@ -82,6 +130,12 @@ export interface JoinOptions {
   readonly root?: string;
   /** How long a submitted operation may stay unannounced before the window asks the sequencer again. Default 5000. */
   readonly submitTimeoutMs?: number;
+  /** Makes identifiers for the groups and roots a policy creates. Default: `crypto.randomUUID()`. */
+  readonly newId?: () => string;
+  /** A window whose last panel is moved away closes itself. Default `true`. Does not apply to the primary window. */
+  readonly closeWhenEmptied?: boolean;
+  /** Asked before a window is closed by the user or because it was emptied; `false` keeps the window open. */
+  readonly onBeforeRootClose?: () => boolean | Promise<boolean>;
   /** An operation this window submitted was refused by the model. */
   readonly onRejected?: (op: Op, error: OpError) => void;
   /** Something went wrong that no caller is waiting on (a listener threw, a catch-up failed). Default: an unhandled rejection. */
@@ -94,13 +148,26 @@ export interface Host {
   readonly label: string;
   readonly primary: boolean;
   readonly root: string | null;
+  /** The root of the primary window. */
+  readonly primaryRoot: string | null;
+  /** The connection this host was joined through. */
+  readonly transport: Transport;
+  /** The identifiers a policy would use; the drag coordinator uses the same source. */
+  newId(): string;
+  /** The app is closing: nothing is reconciled or closed any more. */
+  readonly paused: boolean;
   /** The last operation applied here. */
   readonly seq: number;
   /** Submits an operation and resolves when it has come back in order and been applied (or refused). */
   submit(op: Op): Promise<SubmitResult>;
   /** Hands the current state to the sequencer, which can then forget the operations before it. */
   publishSnapshot(): Promise<void>;
-  openRootWindow(root: string, at?: { readonly x: number; readonly y: number }): Promise<string>;
+  openRootWindow(root: string, at?: Point): Promise<string>;
+  /**
+   * Closes this window the way the user closing it would: its groups go back to the primary window, then its root is
+   * removed and the window destroyed. Nothing is closed if an operation is refused or `onBeforeRootClose` says no.
+   */
+  closeRoot(): Promise<CloseResult>;
   /** Leaves the workspace: stops delivery and fails whatever is waiting. */
   close(): void;
 }
@@ -114,6 +181,7 @@ interface Inflight {
 
 export async function joinDock(transport: Transport, options: JoinOptions = {}): Promise<Host> {
   const timeoutMs = options.submitTimeoutMs ?? 5000;
+  const newId = options.newId ?? (() => crypto.randomUUID());
   const reportError = options.onError ?? ((error: unknown) => void Promise.reject(error));
   const store = createStore(createWorkspace());
 
@@ -123,6 +191,8 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
   let draining = false;
   let syncing: Promise<void> | null = null;
   let closed = false;
+  let paused = false;
+  let closing: Promise<CloseResult> | null = null;
 
   let nextClientSeq = 0;
   const queue: Array<{ op: Op; resolve: (r: SubmitResult) => void }> = [];
@@ -252,11 +322,18 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
   drain();
   schedulePump();
 
-  return {
+  const stops: Array<() => void> = [];
+  const host: Host = {
     store,
     label: hello.label,
     primary: hello.primary,
     root: hello.root,
+    primaryRoot: hello.primaryRoot,
+    transport,
+    newId,
+    get paused() {
+      return paused;
+    },
     get seq() {
       return applied ?? 0;
     },
@@ -274,13 +351,44 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
       await transport.snapshot(seq, JSON.parse(serialize(store.getState())) as unknown);
     },
     openRootWindow: (root, at) => transport.openRootWindow(root, at),
+    closeRoot() {
+      closing ??= closeRoot(host, options.onBeforeRootClose).finally(() => {
+        closing = null;
+      });
+      return closing;
+    },
     close() {
       if (closed) return;
       closed = true;
+      for (const stop of stops.splice(0)) stop();
       unlisten();
       const waiting = [...queue.splice(0)];
       for (const job of waiting) job.resolve(failure('closed', 'the window left the workspace'));
       if (inflight) settle(inflight.clientSeq, failure('closed', 'the window left the workspace'));
     },
   };
+
+  // what a window does about its own end, and the app's: only windows with an extra root close themselves
+  stops.push(await transport.onShutdown(() => {
+    paused = true;
+  }));
+  if (!host.primary && host.root !== null) {
+    stops.push(await transport.onCloseRequested(async () => {
+      const result = await host.closeRoot();
+      if (!result.ok && result.reason !== 'shutdown') reportError(new Error(`the window was not closed: ${result.reason}`));
+    }));
+    if (options.closeWhenEmptied !== false) {
+      const root = host.root;
+      let hadContent = !isEmptyRoot(store.getState(), root) && store.getState().roots[root] !== undefined;
+      stops.push(store.subscribe((state) => {
+        const empty = isEmptyRoot(state, root);
+        if (!empty) hadContent = state.roots[root] !== undefined;
+        else if (hadContent) {
+          hadContent = false;
+          void host.closeRoot().catch(reportError);
+        }
+      }));
+    }
+  }
+  return host;
 }

@@ -4,6 +4,7 @@
 //! window can apply the same operations to its own copy of the workspace and arrive at the same state. It also opens
 //! the windows that show the extra roots of a workspace. It does not interpret operations or snapshots.
 
+mod native;
 mod registry;
 mod sequencer;
 
@@ -11,7 +12,10 @@ use registry::Registry;
 use sequencer::{CatchUp, Sequencer, Snapshot};
 use serde::Serialize;
 use serde_json::Value;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use tauri::{
     plugin::{Builder as PluginBuilder, TauriPlugin},
     AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, Runtime, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
@@ -23,6 +27,10 @@ const EVENT_APPLIED: &str = "dock:applied";
 const EVENT_WINDOW_READY: &str = "dock:window-ready";
 /// Event announcing that a window is gone (`{ root, label }`).
 const EVENT_WINDOW_CLOSED: &str = "dock:window-closed";
+/// Event carrying a message from one window to another (drag feedback); it is not ordered and may be dropped.
+const EVENT_RELAY: &str = "dock:relay";
+/// Event announcing that the app is closing: windows stop reconciling and closing policies.
+const EVENT_SHUTDOWN: &str = "dock:shutdown";
 
 /// Adjusts the builder of every window the plugin opens for an extra root.
 type WindowHook<R> = Box<dyn for<'a> Fn(WebviewWindowBuilder<'a, R, AppHandle<R>>) -> WebviewWindowBuilder<'a, R, AppHandle<R>> + Send + Sync>;
@@ -32,10 +40,12 @@ struct Config<R: Runtime> {
     window_url: String,
     window_size: (f64, f64),
     window_hook: Option<WindowHook<R>>,
+    exit_with_primary: bool,
 }
 
 struct Shared<R: Runtime> {
     config: Config<R>,
+    shutting_down: AtomicBool,
     sequencer: Mutex<Sequencer>,
     registry: Mutex<Registry>,
 }
@@ -48,7 +58,7 @@ pub struct Error {
 }
 
 impl Error {
-    fn new(code: &'static str, message: impl ToString) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl ToString) -> Self {
         Self { code, message: message.to_string() }
     }
 }
@@ -65,7 +75,7 @@ impl From<sequencer::Error> for Error {
     }
 }
 
-type Result<T> = std::result::Result<T, Error>;
+pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     m.lock().map_err(|_| Error::new("poisoned", "internal state is unusable after a panic"))
@@ -79,6 +89,8 @@ struct Hello {
     primary: bool,
     /// The root this window shows, if it is known yet. The primary window tells its root with `root` on the first hello.
     root: Option<String>,
+    /// The root of the primary window, where a closing window's content goes back to.
+    primary_root: Option<String>,
     sync: CatchUp,
 }
 
@@ -91,19 +103,19 @@ struct Hello {
 fn hello<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State<'_, Shared<R>>, last_seq: Option<u64>, root: Option<String>) -> Result<Hello> {
     let label = window.label().to_owned();
     let primary = label == shared.config.primary;
-    let root = {
+    let (root, primary_root) = {
         let mut registry = lock(&shared.registry)?;
         if let Some(root) = root.as_deref().filter(|_| primary) {
             registry.claim(&label, root);
         }
-        registry.root_of(&label).map(str::to_owned)
+        (registry.root_of(&label).map(str::to_owned), registry.root_of(&shared.config.primary).map(str::to_owned))
     };
     let sync = lock(&shared.sequencer)?.sync(last_seq);
     // a window that had no state has just joined; a repeated hello (catching up after a gap) is not news
     if let (Some(root), false, None) = (&root, primary, last_seq) {
         let _ = app.emit(EVENT_WINDOW_READY, serde_json::json!({ "root": root, "label": label }));
     }
-    Ok(Hello { label, primary, root, sync })
+    Ok(Hello { label, primary, root, primary_root, sync })
 }
 
 /// Puts an operation in order and announces it to every window, the submitter included. Returns its sequence number.
@@ -147,8 +159,7 @@ async fn open_root_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Share
     if let Some(hook) = &shared.config.window_hook {
         builder = hook(builder);
     }
-    let built = builder.build();
-    let window = match built {
+    let window = match builder.build() {
         Ok(window) => window,
         Err(e) => {
             lock(&shared.registry)?.release(&label);
@@ -170,17 +181,104 @@ async fn open_root_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Share
     Ok(label)
 }
 
+#[derive(Serialize)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowHit {
+    label: String,
+    /// The root the window shows; `None` for a window of the app that does not show one.
+    root: Option<String>,
+    /// The point in that window's own viewport, in CSS pixels.
+    client: Point,
+}
+
+#[derive(Serialize)]
+struct WindowAt {
+    /// The point that was asked about, in physical pixels of the virtual screen.
+    point: Point,
+    hit: Option<WindowHit>,
+}
+
+/// Which window of this app is topmost under a screen point, with the point in that window's viewport.
+/// Without a point the current cursor position is used. Windows can overlap and only the operating system knows which
+/// is in front, so this asks it; where that is not implemented it fails with the code `unsupported`.
+#[tauri::command]
+fn window_at<R: Runtime>(app: AppHandle<R>, shared: State<'_, Shared<R>>, x: Option<f64>, y: Option<f64>) -> Result<WindowAt> {
+    let point = match (x, y) {
+        (Some(x), Some(y)) => Point { x, y },
+        _ => {
+            let p = app.cursor_position().map_err(|e| Error::new("no-cursor", e))?;
+            Point { x: p.x, y: p.y }
+        }
+    };
+    let hit = match native::top_level_window_at(&app, point.x.round() as i32, point.y.round() as i32)? {
+        None => None,
+        Some(label) => {
+            let window = app.get_webview_window(&label);
+            let origin = window.as_ref().and_then(|w| w.inner_position().ok());
+            let scale = window.as_ref().and_then(|w| w.scale_factor().ok()).unwrap_or(1.0);
+            origin.map(|o| WindowHit {
+                root: lock(&shared.registry).ok().and_then(|r| r.root_of(&label).map(str::to_owned)),
+                client: Point { x: (point.x - o.x as f64) / scale, y: (point.y - o.y as f64) / scale },
+                label,
+            })
+        }
+    };
+    Ok(WindowAt { point, hit })
+}
+
+/// Sends a message to one window. Used for drag feedback: not ordered, may be dropped, never changes the workspace.
+#[tauri::command]
+fn relay<R: Runtime>(app: AppHandle<R>, label: String, message: Value) -> Result<()> {
+    app.emit_to(label.as_str(), EVENT_RELAY, message).map_err(|e| Error::new("emit-failed", e))
+}
+
+#[derive(Serialize)]
+struct RootWindow {
+    label: String,
+    root: String,
+}
+
+/// The windows that show a root, with their roots.
+#[tauri::command]
+fn list_root_windows<R: Runtime>(_app: AppHandle<R>, shared: State<'_, Shared<R>>) -> Result<Vec<RootWindow>> {
+    let registry = lock(&shared.registry)?;
+    Ok(registry.entries().into_iter().map(|(label, root)| RootWindow { label, root }).collect())
+}
+
+/// Destroys the window that shows `root`. Returns whether there was one. The primary window is not closed this way.
+#[tauri::command]
+fn destroy_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Shared<R>>, root: String) -> Result<bool> {
+    let label = match lock(&shared.registry)?.label_of(&root) {
+        Some(label) => label.to_owned(),
+        None => return Ok(false),
+    };
+    if label == shared.config.primary {
+        return Err(Error::new("primary", "the primary window is closed by the user and ends the app"));
+    }
+    match app.get_webview_window(&label) {
+        Some(window) => window.destroy().map(|_| true).map_err(|e| Error::new("destroy-failed", e)),
+        None => Ok(false),
+    }
+}
+
 /// Plugin settings.
 pub struct Builder<R: Runtime = tauri::Wry> {
     primary: String,
     window_url: String,
     window_size: (f64, f64),
     window_hook: Option<WindowHook<R>>,
+    exit_with_primary: bool,
 }
 
 impl<R: Runtime> Default for Builder<R> {
     fn default() -> Self {
-        Self { primary: "main".to_owned(), window_url: "index.html".to_owned(), window_size: (900.0, 600.0), window_hook: None }
+        Self { primary: "main".to_owned(), window_url: "index.html".to_owned(), window_size: (900.0, 600.0), window_hook: None, exit_with_primary: true }
     }
 }
 
@@ -218,21 +316,57 @@ impl<R: Runtime> Builder<R> {
         self
     }
 
+    /// Whether closing the primary window ends the app: every other window is destroyed and the app exits. Defaults to
+    /// `true`. With `false` the app handles the primary window's close request itself.
+    pub fn exit_with_primary(mut self, exit: bool) -> Self {
+        self.exit_with_primary = exit;
+        self
+    }
+
     pub fn build(self) -> TauriPlugin<R> {
-        let config = Config { primary: self.primary, window_url: self.window_url, window_size: self.window_size, window_hook: self.window_hook };
+        let config = Config {
+            primary: self.primary,
+            window_url: self.window_url,
+            window_size: self.window_size,
+            window_hook: self.window_hook,
+            exit_with_primary: self.exit_with_primary,
+        };
         PluginBuilder::new("dock")
-            .invoke_handler(tauri::generate_handler![hello, submit, snapshot, open_root_window])
+            .invoke_handler(tauri::generate_handler![hello, submit, snapshot, open_root_window, window_at, relay, list_root_windows, destroy_window])
             .setup(move |app, _api| {
-                app.manage(Shared::<R> { config, sequencer: Mutex::new(Sequencer::new()), registry: Mutex::new(Registry::new()) });
+                app.manage(Shared::<R> {
+                    config,
+                    shutting_down: AtomicBool::new(false),
+                    sequencer: Mutex::new(Sequencer::new()),
+                    registry: Mutex::new(Registry::new()),
+                });
                 Ok(())
             })
             .on_event(|app, event| {
-                if let RunEvent::WindowEvent { label, event: WindowEvent::Destroyed, .. } = event {
-                    let shared = app.state::<Shared<R>>();
-                    let root = shared.registry.lock().ok().and_then(|mut r| r.release(label));
-                    if let Some(root) = root {
-                        let _ = app.emit(EVENT_WINDOW_CLOSED, serde_json::json!({ "root": root, "label": label }));
+                let RunEvent::WindowEvent { label, event, .. } = event else { return };
+                let shared = app.state::<Shared<R>>();
+                match event {
+                    WindowEvent::CloseRequested { api, .. } if shared.config.exit_with_primary && *label == shared.config.primary => {
+                        if shared.shutting_down.swap(true, Ordering::SeqCst) {
+                            return; // already shutting down: let this close go through
+                        }
+                        // the primary window ends the app: tell the windows first so they stop reconciling, then take them down
+                        api.prevent_close();
+                        let _ = app.emit(EVENT_SHUTDOWN, ());
+                        for (other, window) in app.webview_windows() {
+                            if other != shared.config.primary {
+                                let _ = window.destroy();
+                            }
+                        }
+                        app.exit(0);
                     }
+                    WindowEvent::Destroyed => {
+                        let root = shared.registry.lock().ok().and_then(|mut r| r.release(label));
+                        if let Some(root) = root {
+                            let _ = app.emit(EVENT_WINDOW_CLOSED, serde_json::json!({ "root": root, "label": label }));
+                        }
+                    }
+                    _ => {}
                 }
             })
             .build()

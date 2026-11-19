@@ -1,4 +1,4 @@
-import type { Applied, HelloReply, Transport } from '../../guest-js/host.ts';
+import type { Applied, HelloReply, Transport, WindowAtReply } from '../../guest-js/host.ts';
 import type { Op } from '@iyulab/dock-core';
 
 /**
@@ -14,6 +14,16 @@ export class FakeBroker {
   readonly roots = new Map<string, string>();
   /** Calls the transports made, in order, for assertions. */
   readonly calls: string[] = [];
+  readonly opened: Array<{ label: string; root: string; at: { x: number; y: number } | undefined }> = [];
+  readonly destroyed: string[] = [];
+  readonly relays: Array<{ from: string; to: string; message: unknown }> = [];
+  readonly relayHandlers = new Map<string, (message: unknown) => void>();
+  readonly closeHandlers = new Map<string, () => Promise<void>>();
+  readonly shutdownHandlers = new Map<string, () => void>();
+  /** What `windowAt` answers, in order; the last one repeats. An `Error` is thrown instead. */
+  windowAtReplies: Array<WindowAtReply | Error> = [];
+  windowAtDelayMs = 0;
+  #windows = 0;
 
   #held: Array<() => void> | null = null;
   #drop = new Set<number>();
@@ -44,6 +54,7 @@ export class FakeBroker {
           label,
           primary,
           root: this.roots.get(label) ?? null,
+          primaryRoot: this.roots.get(this.primary) ?? null,
           sync: this.#sync(lastSeq),
         };
         this.beforeHelloReply?.();
@@ -72,11 +83,59 @@ export class FakeBroker {
         this.snapshot = { seq, blob: structuredClone(blob) };
         this.tail = this.tail.filter((a) => a.seq > seq);
       },
-      openRootWindow: async (root) => {
+      openRootWindow: async (root, at) => {
         this.calls.push(`${label}:open:${root}`);
-        return `dock-${root}`;
+        const existing = [...this.roots].find(([, r]) => r === root)?.[0];
+        if (existing) return existing;
+        const opened = `dock-${++this.#windows}`;
+        this.roots.set(opened, root);
+        this.opened.push({ label: opened, root, at });
+        return opened;
+      },
+      destroyWindow: async (root) => {
+        this.calls.push(`${label}:destroy:${root}`);
+        this.destroyed.push(root);
+        const found = [...this.roots].find(([, r]) => r === root)?.[0];
+        if (found) this.roots.delete(found);
+        return found !== undefined;
+      },
+      rootWindows: async () => [...this.roots].map(([l, r]) => ({ label: l, root: r })),
+      windowAt: async () => {
+        this.calls.push(`${label}:windowAt`);
+        if (this.windowAtDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.windowAtDelayMs));
+        const next = this.windowAtReplies.length > 1 ? this.windowAtReplies.shift() : this.windowAtReplies[0];
+        if (next === undefined) return { point: { x: 0, y: 0 }, hit: null };
+        if (next instanceof Error) throw next;
+        return structuredClone(next);
+      },
+      relay: async (to, message) => {
+        this.relays.push({ from: label, to, message: structuredClone(message) });
+        this.relayHandlers.get(to)?.(structuredClone(message));
+      },
+      onRelay: async (handler) => {
+        this.relayHandlers.set(label, handler);
+        return () => void this.relayHandlers.delete(label);
+      },
+      onCloseRequested: async (handler) => {
+        this.closeHandlers.set(label, handler);
+        return () => void this.closeHandlers.delete(label);
+      },
+      onShutdown: async (handler) => {
+        this.shutdownHandlers.set(label, handler);
+        return () => void this.shutdownHandlers.delete(label);
       },
     };
+  }
+
+  /** The user presses the close button of a window. */
+  requestClose(label: string): Promise<void> {
+    const handler = this.closeHandlers.get(label);
+    if (!handler) throw new Error(`${label} does not intercept close requests`);
+    return handler();
+  }
+
+  shutdown(): void {
+    for (const handler of this.shutdownHandlers.values()) handler();
   }
 
   /** Announcements are queued instead of delivered until `release()`. */

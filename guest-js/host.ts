@@ -47,6 +47,11 @@ export interface HelloReply {
   /** The root of the primary window: where the content of a closing window goes back to. */
   readonly primaryRoot: string | null;
   readonly sync: SyncReply;
+  /**
+   * Primary window, first join only: the file the workspace was stored in could not be used (unreadable, cut off, not
+   * written by the plugin). The plugin has kept it aside and the workspace starts from `initial`. Absent otherwise.
+   */
+  readonly restoreError?: string | null;
 }
 
 export interface Point {
@@ -147,8 +152,11 @@ export interface JoinOptions {
   /** A window whose last panel is moved away closes itself. Default `true`. Does not apply to the primary window. */
   readonly closeWhenEmptied?: boolean;
   /**
-   * The snapshot the plugin restored cannot be used (primary window only). Return a workspace to start from instead,
-   * for instance a default layout after telling the user; return nothing to fail the join with the original error.
+   * The stored workspace cannot be used (primary window only). Either the snapshot the plugin restored is invalid:
+   * return a workspace to start from instead, for instance a default layout after telling the user, or return nothing
+   * to fail the join with the original error. Or the stored file itself was unreadable or cut off: the plugin has kept
+   * it aside, and the workspace starts from `initial`, or from the workspace returned here; the return value cannot
+   * fail the join. Without this callback the second case is reported to `onError`.
    */
   readonly onRestoreError?: (error: Error) => Workspace | null | undefined;
   /** After restoring a workspace, the primary window opens a window for every extra root in it. Default `true`. */
@@ -296,10 +304,12 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
   const load = (reply: HelloReply): void => {
     const { snapshot, tail } = reply.sync;
     if (snapshot) {
+      // a restored workspace is always the state before the first operation of this run: its number says nothing
+      const where = snapshot.seq > 0 ? ` at seq ${snapshot.seq}` : ' (the workspace stored by the last run)';
       const parsed = parseWorkspace(snapshot.blob);
-      if (!parsed.ok) throw new Error(`invalid snapshot at seq ${snapshot.seq}: ${parsed.error.message}`);
+      if (!parsed.ok) throw new Error(`invalid snapshot${where}: ${parsed.error.message}`);
       const replaced = store.replace(parsed.workspace);
-      if (!replaced.ok) throw new Error(`invalid snapshot at seq ${snapshot.seq}: ${replaced.errors[0]}`);
+      if (!replaced.ok) throw new Error(`invalid snapshot${where}: ${replaced.errors[0]}`);
       applied = snapshot.seq;
     }
     for (const a of tail) buffer.set(a.seq, a);
@@ -342,7 +352,14 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
     hello = await transport.hello(null, options.root);
     if (hello.sync.snapshot === null) {
       if (!hello.primary) throw new Error('the workspace has not started yet');
-      await start(options.initial ?? createWorkspace());
+      let initial = options.initial ?? createWorkspace();
+      if (hello.primary && typeof hello.restoreError === 'string') {
+        // the stored file was unusable and the plugin has kept it aside: start over, and say so
+        const error = new Error(hello.restoreError);
+        if (options.onRestoreError) initial = options.onRestoreError(error) ?? initial;
+        else reportError(error);
+      }
+      await start(initial);
       for (const a of hello.sync.tail) buffer.set(a.seq, a);
     } else {
       try {

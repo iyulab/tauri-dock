@@ -81,4 +81,53 @@ test('the workspace is saved while the app runs and when it closes, and restored
   assert.equal(existsSync(`${file}.rejected`), true, 'the stored layout that was not used is kept, not overwritten');
   assert.deepEqual((JSON.parse(readFileSync(`${file}.rejected`, 'utf8')) as { blob: unknown }).blob, { version: 99 });
   assert.equal(await exitByClosingPrimary(main3), 0);
+  session.stop();
+
+  /* fourth run: a stored file that is not even JSON (cut off by a crash) is kept aside, the app is told, and it starts */
+  rmSync(`${file}.rejected`, { force: true });
+  const cut = '{"seq": 5, "blob": {"version":1, "roots": ';
+  writeFileSync(file, cut);
+  session = await Session.start(env);
+  const main4 = await session.window('main');
+  await main4.waitFor(`dock.element.shadowRoot.querySelector('.tab')`, 'the render after a cut-off file');
+  assert.deepEqual((await tabs(main4)).sort(), ['Console', 'Editor', 'Files', 'Search'], 'the application starts from its default layout');
+  assert.equal(readFileSync(`${file}.rejected`, 'utf8'), cut, 'the cut-off file is kept as it was');
+  const notes = await main4.eval<string[]>('dock.restoreNotes');
+  assert.equal(notes.length, 1, 'the application was told once');
+  assert.match(notes[0] ?? '', /not valid JSON.*cut off.*workspace\.json\.rejected/);
+  assert.equal(storedFileIsValid(), true, 'the file now holds the default layout');
+  assert.equal(await exitByClosingPrimary(main4), 0);
+});
+
+function storedFileIsValid(): boolean {
+  try {
+    const file2 = JSON.parse(readFileSync(file, 'utf8')) as { blob?: unknown };
+    return typeof file2.blob === 'object' && file2.blob !== null;
+  } catch {
+    return false;
+  }
+}
+
+test('a pause after the last change brings the file up to date without closing the app', { skip: !runnable && 'needs the built example on Windows', timeout: 120000 }, async () => {
+  rmSync(file, { force: true });
+  rmSync(`${file}.rejected`, { force: true });
+  // a count that is never reached: only the pause can trigger the snapshot
+  session = await Session.start({ DOCK_EXAMPLE_STATE_FILE: file, DOCK_EXAMPLE_SNAPSHOT_EVERY: '1000', DOCK_EXAMPLE_SNAPSHOT_IDLE_MS: '700' });
+  const main = await session.window('main');
+  await main.waitFor(`dock.element.shadowRoot.querySelector('.tab')`, 'the first render');
+  const stored = (): { seq: number; blob: unknown } => JSON.parse(readFileSync(file, 'utf8')) as { seq: number; blob: unknown };
+  assert.equal(stored().seq, 0);
+  for (const panel of ['files', 'editor', 'files']) {
+    assert.equal((await main.eval<{ ok: boolean }>(`dock.host.submit({ type: 'activate', panel: ${JSON.stringify(panel)} })`)).ok, true);
+  }
+  const submittedAt = Date.now();
+  // the file does not move while operations are still coming...
+  assert.equal(stored().seq, 0, 'nothing is written the moment an operation is submitted');
+  // ...and does within a little over the pause once they stop
+  while (stored().seq < 3 && Date.now() - submittedAt < 8000) await new Promise((resolve) => setTimeout(resolve, 50));
+  const took = Date.now() - submittedAt;
+  assert.equal(stored().seq, 3, `the file caught up after the pause (took ${took} ms)`);
+  assert.ok(took >= 600, `not before the pause is over (took ${took} ms)`);
+  assert.deepEqual(stored().blob, JSON.parse(await stateOf(main)));
+  assert.equal(await exitByClosingPrimary(main), 0);
 });

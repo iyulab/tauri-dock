@@ -76,6 +76,32 @@ test('a layout that cannot be restored becomes what the application says, or fai
   await assert.rejects(join(without.transport('main'), { root: 'main', onRestoreError: () => null }), /snapshot/);
 });
 
+test('a stored file the plugin could not use starts the workspace from `initial` and is reported, never blank', async () => {
+  const initial = build([{ type: 'add-root', root: 'main' }]);
+  // with the application's callback: it may pick the starting workspace
+  const withHook = new FakeBroker();
+  withHook.restoreError = 'the stored workspace file is not valid JSON; it may have been cut off; the file was kept as workspace.json.rejected';
+  const seen: string[] = [];
+  const chosen = build([{ type: 'add-root', root: 'main' }, { type: 'add-panel', panel: { id: 'n', title: 'Notes' }, to: { kind: 'root', root: 'main', ids: { group: 'g' } } }]);
+  const main = await join(withHook.transport('main'), { root: 'main', initial, onRestoreError: (e) => (seen.push(e.message), chosen) });
+  assert.match(seen[0] ?? '', /cut off.*workspace\.json\.rejected/);
+  assert.equal(state(main), serialize(chosen));
+  // the callback may decline: the join does not fail, the application's initial layout is used
+  const declined = new FakeBroker();
+  declined.restoreError = 'unusable';
+  const second = await join(declined.transport('main'), { root: 'main', initial, onRestoreError: () => null });
+  assert.equal(state(second), serialize(initial));
+  // without a callback the error goes where other unattended errors go, and the window still starts
+  const bare = new FakeBroker();
+  bare.restoreError = 'unusable';
+  const errors: unknown[] = [];
+  const third = await join(bare.transport('main'), { root: 'main', initial, onError: (e) => errors.push(e) });
+  assert.equal(state(third), serialize(initial));
+  assert.deepEqual(errors.map((e) => (e as Error).message), ['unusable']);
+  // told once: a window that only reloads is not told again, and a secondary window never is
+  assert.equal(bare.snapshot?.seq, 0);
+});
+
 /* ------------------------------------------------------------------------ a root without a window (primary) */
 
 test('a root whose window is gone has its content taken back by the primary window, after the grace period', async () => {

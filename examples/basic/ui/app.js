@@ -25,6 +25,7 @@ function initialWorkspace() {
 }
 
 const grace = Number(new URLSearchParams(location.search).get('grace'));
+const restoreNotes = [];
 const host = await connect({
   initial: initialWorkspace(),
   root: 'main',
@@ -33,6 +34,7 @@ const host = await connect({
   // a stored layout that no longer loads becomes the default layout
   onRestoreError: (error) => {
     console.warn(`the stored layout was not used: ${error.message}`);
+    restoreNotes.push(error.message);
     return initialWorkspace();
   },
 });
@@ -77,4 +79,4 @@ document.getElementById('new-window').addEventListener('click', async () => {
   if (added.ok) await host.openRootWindow(root);
 });
 
-window.dock = { host, element };
+window.dock = { host, element, restoreNotes };

@@ -7,6 +7,7 @@ use tauri::{AppHandle, Runtime, WebviewUrl, WebviewWindowBuilder};
 // - DOCK_EXAMPLE_STATE_FILE keeps the workspace in that file between runs. A real app would use
 //   `Builder::persist("workspace.json")` to keep it in its data directory.
 // - DOCK_EXAMPLE_SNAPSHOT_EVERY asks a window for a snapshot after that many operations.
+// - DOCK_EXAMPLE_SNAPSHOT_IDLE_MS asks a window for a snapshot after operations have stopped for that many milliseconds.
 // - DOCK_EXAMPLE_GRACE_MS shortens how long a root may be without a window before it is put right.
 #[cfg(windows)]
 fn with_debug_port<'a, R: Runtime>(builder: WebviewWindowBuilder<'a, R, AppHandle<R>>) -> WebviewWindowBuilder<'a, R, AppHandle<R>> {
@@ -33,6 +34,9 @@ fn main() {
     }
     if let Some(every) = std::env::var("DOCK_EXAMPLE_SNAPSHOT_EVERY").ok().and_then(|v| v.parse().ok()) {
         dock = dock.snapshot_every(every);
+    }
+    if let Some(ms) = std::env::var("DOCK_EXAMPLE_SNAPSHOT_IDLE_MS").ok().and_then(|v| v.parse().ok()) {
+        dock = dock.snapshot_idle(std::time::Duration::from_millis(ms));
     }
     tauri::Builder::default()
         .plugin(dock.build())

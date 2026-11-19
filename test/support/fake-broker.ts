@@ -31,6 +31,8 @@ export class FakeBroker {
   #drop = new Set<number>();
   /** Runs between computing the answer to `hello` and handing it to the window: events sequenced here race the answer. */
   beforeHelloReply: (() => void) | null = null;
+  /** What the plugin reports to the primary window's first `hello` when the stored file was unusable. */
+  restoreError: string | null = null;
   failNextSubmit: Error | null = null;
   /** The next submit is sequenced and announced, but its result never reaches the caller. */
   hangNextSubmit = false;
@@ -58,6 +60,7 @@ export class FakeBroker {
           root: this.roots.get(label) ?? null,
           primaryRoot: this.roots.get(this.primary) ?? null,
           sync: this.#sync(lastSeq),
+          ...(primary && lastSeq === null && this.restoreError !== null ? { restoreError: this.restoreError } : {}),
         };
         this.beforeHelloReply?.();
         return structuredClone(reply);

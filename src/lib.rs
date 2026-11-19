@@ -4,11 +4,13 @@
 //! window can apply the same operations to its own copy of the workspace and arrive at the same state. It also opens
 //! the windows that show the extra roots of a workspace. It does not interpret operations or snapshots.
 
+mod idle;
 mod native;
 mod persist;
 mod registry;
 mod sequencer;
 
+use idle::Idle;
 use registry::Registry;
 use sequencer::{CatchUp, Sequencer, Snapshot};
 use serde::Serialize;
@@ -59,6 +61,7 @@ struct Config<R: Runtime> {
     exit_with_primary: bool,
     persist: Option<PersistTarget>,
     snapshot_every: usize,
+    snapshot_idle: Duration,
 }
 
 struct Shared<R: Runtime> {
@@ -69,6 +72,10 @@ struct Shared<R: Runtime> {
     requested_at: AtomicU64,
     /// The stored workspace was loaded from the file and no window has handed in a snapshot since.
     restored: AtomicBool,
+    /// Why the stored workspace file could not be used, until the primary window has been told (once).
+    restore_error: Mutex<Option<String>>,
+    /// Runs out when operations have stopped coming (only counting while the workspace is persisted).
+    idle: Idle,
     shutting_down: AtomicBool,
     sequencer: Mutex<Sequencer>,
     registry: Mutex<Registry>,
@@ -116,6 +123,10 @@ struct Hello {
     /// The root of the primary window, where a closing window's content goes back to.
     primary_root: Option<String>,
     sync: CatchUp,
+    /// Primary window, first join only: the stored workspace file was unusable and has been kept aside, so the workspace
+    /// starts from the application's initial layout. Absent when there is nothing to report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_error: Option<String>,
 }
 
 /// A window joins: it learns its role and root and receives everything it has not applied yet.
@@ -139,7 +150,8 @@ fn hello<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State<
     if let (Some(root), false, None) = (&root, primary, last_seq) {
         let _ = app.emit(EVENT_WINDOW_READY, serde_json::json!({ "root": root, "label": label }));
     }
-    Ok(Hello { label, primary, root, primary_root, sync })
+    let restore_error = if primary && last_seq.is_none() { lock(&shared.restore_error)?.take() } else { None };
+    Ok(Hello { label, primary, root, primary_root, sync, restore_error })
 }
 
 /// Puts an operation in order and announces it to every window, the submitter included. Returns its sequence number.
@@ -157,6 +169,11 @@ fn submit<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State
     if every > 0 && sequencer.tail_len() >= every && applied.seq >= shared.requested_at.load(Ordering::Relaxed) + every as u64 {
         shared.requested_at.store(applied.seq, Ordering::Relaxed);
         let _ = app.emit_to(window.label(), EVENT_SNAPSHOT_REQUEST, applied.seq);
+    }
+    // a run of operations that ends well before `snapshot_every` would otherwise reach the file only at the primary
+    // window's close, and a crash or force-quit would lose all of it
+    if shared.persist_path.is_some() && !shared.config.snapshot_idle.is_zero() {
+        shared.idle.arm(shared.config.snapshot_idle, window.label());
     }
     Ok(applied.seq)
 }
@@ -318,6 +335,7 @@ pub struct Builder<R: Runtime = tauri::Wry> {
     exit_with_primary: bool,
     persist: Option<PersistTarget>,
     snapshot_every: usize,
+    snapshot_idle: Duration,
 }
 
 impl<R: Runtime> Default for Builder<R> {
@@ -330,6 +348,7 @@ impl<R: Runtime> Default for Builder<R> {
             exit_with_primary: true,
             persist: None,
             snapshot_every: 256,
+            snapshot_idle: Duration::from_secs(2),
         }
     }
 }
@@ -395,6 +414,16 @@ impl<R: Runtime> Builder<R> {
         self
     }
 
+    /// With `persist`: asks a window for a snapshot once operations have stopped for this long, so that the file holds
+    /// the latest arrangement shortly after a change and not only every `snapshot_every` operations or when the primary
+    /// window closes. What a crash or force-quit can lose is at most the operations of the last `snapshot_idle` (and,
+    /// during a run of operations without a pause, up to `snapshot_every`). `Duration::ZERO` never asks. Defaults to 2
+    /// seconds.
+    pub fn snapshot_idle(mut self, idle: Duration) -> Self {
+        self.snapshot_idle = idle;
+        self
+    }
+
     pub fn build(self) -> TauriPlugin<R> {
         let config = Config {
             primary: self.primary,
@@ -404,6 +433,7 @@ impl<R: Runtime> Builder<R> {
             exit_with_primary: self.exit_with_primary,
             persist: self.persist,
             snapshot_every: self.snapshot_every,
+            snapshot_idle: self.snapshot_idle,
         };
         PluginBuilder::new("dock")
             .invoke_handler(tauri::generate_handler![hello, submit, snapshot, open_root_window, window_at, relay, list_root_windows, destroy_window])
@@ -415,18 +445,33 @@ impl<R: Runtime> Builder<R> {
                 };
                 // a stored workspace is the state before any operation of this run
                 let mut sequencer = Sequencer::new();
-                let mut restored = false;
-                if let Some(blob) = persist_path.as_deref().and_then(persist::load) {
-                    restored = sequencer.put_snapshot(Snapshot { seq: 0, blob }).is_ok();
-                }
+                let (stored, restore_error) = persist_path.as_deref().map(persist::restore).unwrap_or((None, None));
+                let restored = match stored {
+                    Some(blob) => sequencer.put_snapshot(Snapshot { seq: 0, blob }).is_ok(),
+                    None => false,
+                };
                 app.manage(Shared::<R> {
                     config,
                     persist_path,
                     requested_at: AtomicU64::new(0),
                     restored: AtomicBool::new(restored),
+                    restore_error: Mutex::new(restore_error),
+                    idle: Idle::new(),
                     shutting_down: AtomicBool::new(false),
                     sequencer: Mutex::new(sequencer),
                     registry: Mutex::new(Registry::new()),
+                });
+                // asks for a snapshot whenever operations have stopped coming for `snapshot_idle`
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let shared = app.state::<Shared<R>>();
+                    loop {
+                        let label = shared.idle.next();
+                        let behind = shared.sequencer.lock().map(|s| s.tail_len() > 0).unwrap_or(false);
+                        if behind && !shared.shutting_down.load(Ordering::SeqCst) {
+                            let _ = app.emit_to(label.as_str(), EVENT_SNAPSHOT_REQUEST, ());
+                        }
+                    }
                 });
                 Ok(())
             })

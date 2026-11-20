@@ -191,7 +191,12 @@ export async function launch(exe: string, env: Record<string, string> = {}): Pro
         else child.kill('SIGKILL');
       }
       killProfileUsers(profile);
-      rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      try {
+        rmSync(profile, { recursive: true, force: true, maxRetries: 25, retryDelay: 200 });
+      } catch {
+        // a browser process is still exiting and holds a file; the directory is a temporary one, so leaving it behind
+        // must not fail a test that has already passed
+      }
     },
   };
 }

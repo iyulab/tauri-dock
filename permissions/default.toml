@@ -2,13 +2,16 @@
 
 [default]
 description = """
-Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, open and
+Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, change to
+a workspace kept under another name and remove one (the primary window only), open and
 destroy windows for extra roots, confirm a request to close one, find the window under the cursor and relay drag feedback between windows.
 """
 permissions = [
   "allow-hello",
   "allow-submit",
   "allow-snapshot",
+  "allow-switch-workspace",
+  "allow-forget-workspace",
   "allow-open-root-window",
   "allow-window-at",
   "allow-relay",

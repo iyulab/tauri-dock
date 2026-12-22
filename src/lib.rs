@@ -7,6 +7,7 @@
 mod closing;
 mod geometry;
 mod idle;
+mod named;
 mod native;
 mod persist;
 mod placement;
@@ -22,7 +23,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
@@ -46,6 +47,8 @@ const EVENT_RELAY: &str = "dock:relay";
 const EVENT_SHUTDOWN: &str = "dock:shutdown";
 /// Event asking a window for a snapshot of its workspace, so the operations before it can be forgotten and saved.
 const EVENT_SNAPSHOT_REQUEST: &str = "dock:snapshot-request";
+/// Event announcing that the app changed workspace (the payload is the number of the one that ended).
+const EVENT_WORKSPACE_CLOSED: &str = "dock:workspace-closed";
 /// How long closing the primary window waits for its last snapshot.
 const SHUTDOWN_SNAPSHOT_WAIT: Duration = Duration::from_millis(3000);
 
@@ -54,6 +57,46 @@ enum PersistTarget {
     /// A file name inside the app's data directory.
     AppData(String),
     Path(PathBuf),
+}
+
+impl PersistTarget {
+    fn resolve<R: Runtime>(&self, app: &AppHandle<R>) -> tauri::Result<PathBuf> {
+        match self {
+            PersistTarget::Path(path) => Ok(path.clone()),
+            PersistTarget::AppData(name) => Ok(app.path().app_data_dir()?.join(name)),
+        }
+    }
+}
+
+/// Where the open workspace is kept. Held while the file is written and while the workspace is changed, so that a
+/// snapshot cannot land in the file of another workspace. Taken before `sequencer`.
+struct Kept {
+    /// The name it was opened under; `None` for the one the app starts with.
+    name: Option<String>,
+    path: Option<PathBuf>,
+}
+
+/// What a workspace starts from: its order (holding the stored workspace, if there is one) and what came with it.
+struct Start {
+    sequencer: Sequencer,
+    restored: bool,
+    restore_error: Option<String>,
+    geometry: HashMap<String, Geometry>,
+}
+
+impl Start {
+    fn from_file(number: u64, path: Option<&Path>, restore_geometry: bool) -> Self {
+        // a stored workspace is the state before any operation of this run
+        let mut sequencer = Sequencer::numbered(number);
+        let (stored, restore_error) = path.map(persist::restore).unwrap_or((None, None));
+        // where the windows were is only worth anything next to a workspace that is restored
+        let geometry = persist::windows_for_run(restore_geometry, path, stored.is_some());
+        let restored = match stored {
+            Some(blob) => sequencer.put_snapshot(Snapshot { seq: 0, blob }).is_ok(),
+            None => false,
+        };
+        Self { sequencer, restored, restore_error, geometry }
+    }
 }
 
 /// Adjusts the builder of every window the plugin opens for an extra root.
@@ -66,6 +109,7 @@ struct Config<R: Runtime> {
     window_hook: Option<WindowHook<R>>,
     exit_with_primary: bool,
     persist: Option<PersistTarget>,
+    named: Option<PersistTarget>,
     restore_geometry: bool,
     snapshot_every: usize,
     snapshot_idle: Duration,
@@ -75,7 +119,10 @@ struct Config<R: Runtime> {
 struct Shared<R: Runtime> {
     config: Config<R>,
     /// Resolved from `config.persist` once the app exists.
-    persist_path: Option<PathBuf>,
+    default_path: Option<PathBuf>,
+    /// Resolved from `config.named`: the directory of the workspaces kept under a name.
+    named_dir: Option<PathBuf>,
+    kept: Mutex<Kept>,
     /// The sequence number at which a snapshot was last asked for, so a slow window is not asked again and again.
     requested_at: AtomicU64,
     /// The stored workspace was loaded from the file and no window has handed in a snapshot since.
@@ -92,6 +139,17 @@ struct Shared<R: Runtime> {
     /// Where the windows for extra roots were last seen (or stored), by root: what the next run restores and what the
     /// file is written with. An entry goes when its window is closed.
     geometry: Mutex<HashMap<String, Geometry>>,
+}
+
+impl<R: Runtime> Shared<R> {
+    fn named_file(&self, name: &str) -> Result<PathBuf> {
+        let dir = self.named_dir.as_deref().ok_or_else(|| Error::new("not-configured", "the app keeps no named workspaces: set Builder::named_workspaces"))?;
+        named::file(dir, name).map_err(|e| Error::new("bad-name", e))
+    }
+
+    fn persisted(&self) -> bool {
+        self.kept.lock().map(|kept| kept.path.is_some()).unwrap_or(false)
+    }
 }
 
 /// What a command reports when it fails. `code` is stable and meant for programs; `message` is for people.
@@ -125,10 +183,21 @@ fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     m.lock().map_err(|_| Error::new("poisoned", "internal state is unusable after a panic"))
 }
 
+/// Refuses a window that still speaks for a workspace the app has left.
+fn same_workspace(sequencer: &Sequencer, workspace: u64) -> Result<()> {
+    if sequencer.workspace() == workspace {
+        return Ok(());
+    }
+    Err(Error::new("workspace-changed", "the app has opened another workspace since this window joined"))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Hello {
     label: String,
+    /// The number of the workspace the window has joined. It comes with every operation, and the window names it in its
+    /// calls, so that nothing meant for one workspace reaches another.
+    workspace: u64,
     /// The window that owns restoring and reconciling (the one whose label was configured as primary).
     primary: bool,
     /// The root this window shows, if it is known yet. The primary window tells its root with `root` on the first hello.
@@ -146,9 +215,13 @@ struct Hello {
 ///
 /// The window must already be listening for `dock:applied` (and buffering) when it calls this, so that nothing
 /// sequenced between the answer and the end of the call is lost. `last_seq` is the last operation it has applied,
-/// or `None` if it has no state.
+/// or `None` if it has no state. `workspace` is the number it was given when it joined, `None` when it is joining.
 #[tauri::command]
-fn hello<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State<'_, Shared<R>>, last_seq: Option<u64>, root: Option<String>) -> Result<Hello> {
+fn hello<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State<'_, Shared<R>>, last_seq: Option<u64>, root: Option<String>, workspace: Option<u64>) -> Result<Hello> {
+    let sequencer = lock(&shared.sequencer)?;
+    if let Some(workspace) = workspace {
+        same_workspace(&sequencer, workspace)?;
+    }
     let label = window.label().to_owned();
     let primary = label == shared.config.primary;
     let (root, primary_root) = {
@@ -158,22 +231,25 @@ fn hello<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State<
         }
         (registry.root_of(&label).map(str::to_owned), registry.root_of(&shared.config.primary).map(str::to_owned))
     };
-    let sync = lock(&shared.sequencer)?.sync(last_seq);
+    let (workspace, sync) = (sequencer.workspace(), sequencer.sync(last_seq));
+    drop(sequencer);
     // a window that had no state has just joined; a repeated hello (catching up after a gap) is not news
     if let (Some(root), false, None) = (&root, primary, last_seq) {
         let _ = app.emit(EVENT_WINDOW_READY, serde_json::json!({ "root": root, "label": label }));
     }
     let restore_error = if primary && last_seq.is_none() { lock(&shared.restore_error)?.take() } else { None };
-    Ok(Hello { label, primary, root, primary_root, sync, restore_error })
+    Ok(Hello { label, workspace, primary, root, primary_root, sync, restore_error })
 }
 
 /// Puts an operation in order and announces it to every window, the submitter included. Returns its sequence number.
 /// The caller learns whether the operation was accepted from the announcement, not from this result: the sequencer
 /// does not know what an operation means.
 #[tauri::command]
-fn submit<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State<'_, Shared<R>>, client_seq: u64, op: Value) -> Result<u64> {
+fn submit<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State<'_, Shared<R>>, workspace: u64, client_seq: u64, op: Value) -> Result<u64> {
+    let persisted = shared.persisted();
     // numbering and announcing under one lock: the order of announcements is the order of numbers
     let mut sequencer = lock(&shared.sequencer)?;
+    same_workspace(&sequencer, workspace)?;
     let applied = sequencer.submit(window.label(), client_seq, op)?;
     app.emit(EVENT_APPLIED, &applied).map_err(|e| Error::new("emit-failed", e))?;
     // the operations after the last snapshot are kept so that a window can catch up; once there are many, ask the
@@ -185,7 +261,7 @@ fn submit<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State
     }
     // a run of operations that ends well before `snapshot_every` would otherwise reach the file only at the primary
     // window's close, and a crash or force-quit would lose all of it
-    if shared.persist_path.is_some() && !shared.config.snapshot_idle.is_zero() {
+    if persisted && !shared.config.snapshot_idle.is_zero() {
         shared.idle.arm(shared.config.snapshot_idle, window.label());
     }
     Ok(applied.seq)
@@ -193,9 +269,14 @@ fn submit<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State
 
 /// Stores a snapshot taken by a window at the sequence number it has applied. The first one starts the workspace.
 #[tauri::command]
-fn snapshot<R: Runtime>(app: AppHandle<R>, shared: State<'_, Shared<R>>, seq: u64, blob: Value) -> Result<()> {
-    lock(&shared.sequencer)?.put_snapshot(Snapshot { seq, blob: blob.clone() })?;
-    if let Some(path) = &shared.persist_path {
+fn snapshot<R: Runtime>(app: AppHandle<R>, shared: State<'_, Shared<R>>, workspace: u64, seq: u64, blob: Value) -> Result<()> {
+    let kept = lock(&shared.kept)?;
+    {
+        let mut sequencer = lock(&shared.sequencer)?;
+        same_workspace(&sequencer, workspace)?;
+        sequencer.put_snapshot(Snapshot { seq, blob: blob.clone() })?;
+    }
+    if let Some(path) = &kept.path {
         // a window that starts over at seq 0 while the stored workspace has not been replaced did not use it: keep the
         // old file (it may be a layout from a newer version) instead of overwriting the only copy
         if shared.restored.swap(false, Ordering::SeqCst) && seq == 0 {
@@ -205,6 +286,58 @@ fn snapshot<R: Runtime>(app: AppHandle<R>, shared: State<'_, Shared<R>>, seq: u6
         persist::save(path, seq, &blob, &windows).map_err(|e| Error::new("persist-failed", e))?;
     }
     Ok(())
+}
+
+/// Leaves the open workspace and opens the one kept under `name`, or, without a name, the one the app started with. The
+/// windows of the old workspace's extra roots are destroyed; the primary window then joins again like at the start of a
+/// run. What the old workspace had not handed in as a snapshot is not saved here: the primary window does that first.
+#[tauri::command]
+fn switch_workspace<R: Runtime>(window: WebviewWindow<R>, app: AppHandle<R>, shared: State<'_, Shared<R>>, name: Option<String>) -> Result<()> {
+    if window.label() != shared.config.primary {
+        return Err(Error::new("not-primary", "only the primary window changes the workspace"));
+    }
+    if shared.shutting_down.load(Ordering::SeqCst) {
+        return Err(Error::new("closing", "the app is closing"));
+    }
+    let path = match name.as_deref() {
+        Some(name) => Some(shared.named_file(name)?),
+        None => shared.default_path.clone(),
+    };
+    let gone = {
+        let mut kept = lock(&shared.kept)?;
+        let mut sequencer = lock(&shared.sequencer)?;
+        let start = Start::from_file(sequencer.workspace() + 1, path.as_deref(), shared.config.restore_geometry);
+        let _ = app.emit(EVENT_WORKSPACE_CLOSED, sequencer.workspace());
+        *sequencer = start.sequencer;
+        *kept = Kept { name, path };
+        shared.requested_at.store(0, Ordering::Relaxed);
+        shared.restored.store(start.restored, Ordering::SeqCst);
+        *lock(&shared.restore_error)? = start.restore_error;
+        *lock(&shared.geometry)? = start.geometry;
+        let gone = lock(&shared.registry)?.clear();
+        gone
+    };
+    for label in gone.iter().filter(|label| **label != shared.config.primary) {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.destroy();
+        }
+    }
+    Ok(())
+}
+
+/// Removes the file of the workspace kept under `name`. Returns whether there was one. The open workspace is refused: its
+/// next snapshot would write the file again.
+#[tauri::command]
+fn forget_workspace<R: Runtime>(window: WebviewWindow<R>, shared: State<'_, Shared<R>>, name: String) -> Result<bool> {
+    if window.label() != shared.config.primary {
+        return Err(Error::new("not-primary", "only the primary window removes a workspace"));
+    }
+    let path = shared.named_file(&name)?;
+    let kept = lock(&shared.kept)?;
+    if kept.name.as_deref() == Some(name.as_str()) {
+        return Err(Error::new("workspace-open", "the workspace is open: open another one first"));
+    }
+    named::forget(&path).map_err(|e| Error::new("forget-failed", e))
 }
 
 /// How long to wait between looks at a window that has just been moved to a monitor of another scale, and how many looks.
@@ -294,8 +427,10 @@ fn remember_windows<R: Runtime>(app: &AppHandle<R>, shared: &Shared<R>) -> Resul
 ///
 /// `x` and `y` are the window's outer position in physical pixels of the virtual screen.
 #[tauri::command]
-async fn open_root_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Shared<R>>, root: String, x: Option<i32>, y: Option<i32>) -> Result<String> {
+async fn open_root_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Shared<R>>, workspace: u64, root: String, x: Option<i32>, y: Option<i32>) -> Result<String> {
     let label = {
+        let sequencer = lock(&shared.sequencer)?;
+        same_workspace(&sequencer, workspace)?;
         let mut registry = lock(&shared.registry)?;
         match registry.allocate(&root) {
             Some(label) => label,
@@ -304,7 +439,7 @@ async fn open_root_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Share
     };
     // with no place asked for, a window comes back where it was last stored for its root
     let known = lock(&shared.geometry)?.get(&root).copied();
-    let restoring = geometry::for_restore(shared.config.restore_geometry, shared.persist_path.is_some(), x.is_some(), known);
+    let restoring = geometry::for_restore(shared.config.restore_geometry, shared.persisted(), x.is_some(), known);
     let (w, h) = restoring.map_or(shared.config.window_size, |g| (g.width, g.height));
     // a root id is an arbitrary identifier, not something to show: start from the primary window's title (the app can
     // adjust it with the window hook)
@@ -339,6 +474,12 @@ async fn open_root_window<R: Runtime>(app: AppHandle<R>, shared: State<'_, Share
         let _ = window.destroy();
         lock(&shared.registry)?.release(&label);
         return Err(Error::new("window-create-failed", e));
+    }
+    // the app may have changed workspace while the window was being made: the window was not there to be taken down then
+    let still = same_workspace(&*lock(&shared.sequencer)?, workspace);
+    if let Err(e) = still {
+        let _ = window.destroy();
+        return Err(e);
     }
     Ok(label)
 }
@@ -445,6 +586,7 @@ pub struct Builder<R: Runtime = tauri::Wry> {
     window_hook: Option<WindowHook<R>>,
     exit_with_primary: bool,
     persist: Option<PersistTarget>,
+    named: Option<PersistTarget>,
     restore_geometry: bool,
     snapshot_every: usize,
     snapshot_idle: Duration,
@@ -460,6 +602,7 @@ impl<R: Runtime> Default for Builder<R> {
             window_hook: None,
             exit_with_primary: true,
             persist: None,
+            named: None,
             restore_geometry: true,
             snapshot_every: 256,
             snapshot_idle: Duration::from_secs(2),
@@ -522,6 +665,21 @@ impl<R: Runtime> Builder<R> {
         self
     }
 
+    /// Lets the primary window open workspaces kept under a name of their own, for instance one per person who signs in
+    /// (`openWorkspace`, `Host.switchWorkspace`, `forgetWorkspace` in the page): each is a file in this directory inside the
+    /// app's data directory. The app still starts with the workspace of `persist`, or, without it, with one that is not
+    /// kept. Without this setting those calls are refused.
+    pub fn named_workspaces(mut self, directory: impl Into<String>) -> Self {
+        self.named = Some(PersistTarget::AppData(directory.into()));
+        self
+    }
+
+    /// Like `named_workspaces`, with the directory at `path`.
+    pub fn named_workspaces_in(mut self, path: impl Into<PathBuf>) -> Self {
+        self.named = Some(PersistTarget::Path(path.into()));
+        self
+    }
+
     /// With `persist`: whether the windows for extra roots come back at the position and size they had. Their places are
     /// stored in the same file whenever it is written and, on the next run, each window opens where its root was last seen;
     /// a position on a monitor that is no longer there is dropped (the window opens where the system puts it, at its stored
@@ -567,40 +725,32 @@ impl<R: Runtime> Builder<R> {
             window_hook: self.window_hook,
             exit_with_primary: self.exit_with_primary,
             persist: self.persist,
+            named: self.named,
             restore_geometry: self.restore_geometry,
             snapshot_every: self.snapshot_every,
             snapshot_idle: self.snapshot_idle,
             close_timeout: self.close_timeout,
         };
         PluginBuilder::new("dock")
-            .invoke_handler(tauri::generate_handler![hello, submit, snapshot, open_root_window, window_at, relay, list_root_windows, destroy_window, close_ack])
+            .invoke_handler(tauri::generate_handler![hello, submit, snapshot, switch_workspace, forget_workspace, open_root_window, window_at, relay, list_root_windows, destroy_window, close_ack])
             .setup(move |app, _api| {
-                let persist_path = match &config.persist {
-                    None => None,
-                    Some(PersistTarget::Path(path)) => Some(path.clone()),
-                    Some(PersistTarget::AppData(name)) => Some(app.path().app_data_dir()?.join(name)),
-                };
-                // a stored workspace is the state before any operation of this run
-                let mut sequencer = Sequencer::new();
-                let (stored, restore_error) = persist_path.as_deref().map(persist::restore).unwrap_or((None, None));
-                // where the windows were is only worth anything next to a workspace that is restored
-                let geometry = persist::windows_for_run(config.restore_geometry, persist_path.as_deref(), stored.is_some());
-                let restored = match stored {
-                    Some(blob) => sequencer.put_snapshot(Snapshot { seq: 0, blob }).is_ok(),
-                    None => false,
-                };
+                let default_path = config.persist.as_ref().map(|target| target.resolve(app)).transpose()?;
+                let named_dir = config.named.as_ref().map(|target| target.resolve(app)).transpose()?;
+                let start = Start::from_file(1, default_path.as_deref(), config.restore_geometry);
                 app.manage(Shared::<R> {
                     config,
-                    persist_path,
+                    kept: Mutex::new(Kept { name: None, path: default_path.clone() }),
+                    default_path,
+                    named_dir,
                     requested_at: AtomicU64::new(0),
-                    restored: AtomicBool::new(restored),
-                    restore_error: Mutex::new(restore_error),
+                    restored: AtomicBool::new(start.restored),
+                    restore_error: Mutex::new(start.restore_error),
                     idle: Idle::new(),
                     closing: Closing::new(),
                     shutting_down: AtomicBool::new(false),
-                    sequencer: Mutex::new(sequencer),
+                    sequencer: Mutex::new(start.sequencer),
                     registry: Mutex::new(Registry::new()),
-                    geometry: Mutex::new(geometry),
+                    geometry: Mutex::new(start.geometry),
                 });
                 // asks for a snapshot whenever operations have stopped coming for `snapshot_idle`
                 let app = app.clone();
@@ -631,7 +781,9 @@ impl<R: Runtime> Builder<R> {
                         let app = app.clone();
                         std::thread::spawn(move || {
                             let shared = app.state::<Shared<R>>();
-                            if shared.persist_path.is_some() {
+                            // nobody to ask when no window has started the workspace (signed out, say)
+                            let started = shared.sequencer.lock().map(|s| s.is_initialized()).unwrap_or(false);
+                            if started && shared.persisted() {
                                 let before = shared.sequencer.lock().map(|s| s.snapshots_stored()).unwrap_or(0);
                                 let _ = app.emit_to(shared.config.primary.as_str(), EVENT_SNAPSHOT_REQUEST, ());
                                 let deadline = Instant::now() + SHUTDOWN_SNAPSHOT_WAIT;

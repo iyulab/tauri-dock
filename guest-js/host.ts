@@ -53,6 +53,8 @@ declare const crypto: { randomUUID(): string };
 
 /** An operation that has been put in the global order. */
 export interface Applied {
+  /** The number of the workspace it belongs to (see `HelloReply.workspace`). */
+  readonly workspace: number;
   readonly seq: number;
   /** Label of the window that submitted it. */
   readonly origin: string;
@@ -76,6 +78,11 @@ export interface SyncReply {
 
 export interface HelloReply {
   readonly label: string;
+  /**
+   * The number of the workspace the window has joined: it changes when the app opens another one (`switchWorkspace`).
+   * The transport names it in every later call, and an operation that carries another number is not this window's.
+   */
+  readonly workspace: number;
   /** The window that starts the workspace and, later, restores and reconciles. */
   readonly primary: boolean;
   /** The root this window shows, if it is known. */
@@ -136,6 +143,8 @@ export interface Transport {
   /** Submits an operation. Resolves with its sequence number once it is in the order, not once it has been applied. */
   submit(clientSeq: number, op: Op): Promise<number>;
   snapshot(seq: number, blob: unknown): Promise<void>;
+  /** Opens the workspace kept under `name` instead (`null`: the one the app started with). See `Host.switchWorkspace`. */
+  switchWorkspace(name: string | null): Promise<void>;
   /** Opens a window for `root`; resolves with its label. `at` is its outer position in physical screen pixels. */
   openRootWindow(root: string, at?: Point): Promise<string>;
   /** Destroys the window that shows `root`. Resolves with whether there was one. */
@@ -160,6 +169,8 @@ export interface Transport {
   onWindowEvent(handler: (event: WindowEvent) => void): Promise<() => void>;
   /** The plugin asks this window for a snapshot of its workspace. */
   onSnapshotRequest(handler: () => void): Promise<() => void>;
+  /** The app has left the workspace with this number. */
+  onWorkspaceClosed(handler: (workspace: number) => void): Promise<() => void>;
 }
 
 export type SubmitError =
@@ -231,6 +242,12 @@ export interface JoinOptions {
   readonly reconcileGraceMs?: number;
   /** Asked before a window is closed by the user or because it was emptied; `false` keeps the window open. */
   readonly onBeforeRootClose?: () => boolean | Promise<boolean>;
+  /**
+   * The app has opened another workspace (`Host.switchWorkspace` in the primary window), so this window, one the app
+   * itself opened, no longer has one: its host is closed and shows what it last showed. Join again to show the new
+   * workspace. Windows the plugin opened are destroyed instead, and the primary window is not told what it did itself.
+   */
+  readonly onWorkspaceClosed?: () => void;
   /** An operation this window submitted was refused by the model. */
   readonly onRejected?: (op: Op, error: OpError) => void;
   /** Something went wrong that no caller is waiting on (a listener threw, a catch-up failed). Default: an unhandled rejection. */
@@ -267,6 +284,14 @@ export interface Host {
   publishSnapshot(): Promise<void>;
   openRootWindow(root: string, at?: Point): Promise<string>;
   /**
+   * Primary window only: leaves this workspace and opens the one kept under `name`, for instance when another person
+   * signs in, or, with `null`, the one the app started with (when they sign out). The layout is saved first, the
+   * windows of the extra roots are destroyed without asking, and this host is closed; then undo `attachRoot` and `connect` again,
+   * as at the start of a run. A layout that could not be saved does not stop the switch, because leaving must always
+   * work: the reason comes back as `saveError`. Rejects, with this host still open, if `name` is refused.
+   */
+  switchWorkspace(name: string | null): Promise<{ readonly saveError: unknown }>;
+  /**
    * Closes this window the way the user closing it would: its groups go back to the primary window, then its root is
    * removed and the window destroyed. Nothing is closed if an operation is refused or `onBeforeRootClose` says no.
    */
@@ -282,6 +307,8 @@ interface Inflight {
   timer: unknown;
 }
 
+const codeOf = (e: unknown): unknown => (typeof e === 'object' && e !== null && 'code' in e ? (e as { code: unknown }).code : undefined);
+
 export async function joinDock(transport: Transport, options: JoinOptions = {}): Promise<Host> {
   const timeoutMs = options.submitTimeoutMs ?? 5000;
   const newId = options.newId ?? (() => crypto.randomUUID());
@@ -290,11 +317,15 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
 
   /** `null` until the window has state. */
   let applied: number | null = null;
+  /** The workspace this window has joined: `null` until it is told. */
+  let workspace: number | null = null;
   const buffer = new Map<number, Applied>();
   let draining = false;
   let syncing: Promise<void> | null = null;
   let closed = false;
   let paused = false;
+  /** This window is opening another workspace. */
+  let switching = false;
   let closing: Promise<CloseResult> | null = null;
   /** The window has been asked to go away, by its closing policy or because it is orphaned. */
   let leaving = false;
@@ -427,7 +458,8 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
       try {
         load(await transport.hello(applied));
       } catch (e) {
-        reportError(e);
+        // a window that has left (the app may have opened another workspace) has nothing to catch up with
+        if (!closed) reportError(e);
       } finally {
         syncing = null;
         drain();
@@ -439,7 +471,8 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
   // 1. listen first and buffer, so that nothing sequenced while we ask to join is lost; 2. ask; 3. apply what we were
   // told, then what was buffered, skipping what is in both
   const unlisten = await transport.listen((a) => {
-    if (closed) return;
+    // an operation of the workspace the app has just left may still be on its way here
+    if (closed || (workspace !== null && a.workspace !== workspace)) return;
     buffer.set(a.seq, a);
     if (!syncing) drain();
   });
@@ -457,6 +490,8 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
   let restored = false;
   try {
     hello = await transport.hello(null, options.root);
+    workspace = hello.workspace;
+    for (const [seq, a] of buffer) if (a.workspace !== workspace) buffer.delete(seq);
     if (hello.sync.snapshot === null) {
       if (!hello.primary) throw new Error('the workspace has not started yet');
       let initial = options.initial ?? createWorkspace();
@@ -517,6 +552,30 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
       await transport.snapshot(seq, JSON.parse(serialize(store.getState())) as unknown);
     },
     openRootWindow: (root, at) => transport.openRootWindow(root, at),
+    async switchWorkspace(name) {
+      if (!host.primary) throw new Error('only the primary window changes the workspace');
+      if (closed) throw new Error('the window left the workspace');
+      let saveError: unknown = null;
+      try {
+        await host.publishSnapshot();
+      } catch (e) {
+        if (codeOf(e) !== 'bad-snapshot') saveError = e; // that one: a window handed in a newer snapshot meanwhile
+      }
+      // the other windows are about to go: that is not content to take back
+      const wasPaused = paused;
+      paused = true;
+      switching = true;
+      try {
+        await transport.switchWorkspace(name);
+      } catch (e) {
+        paused = wasPaused;
+        throw e;
+      } finally {
+        switching = false;
+      }
+      host.close();
+      return { saveError };
+    },
     closeRoot() {
       closing ??= closeRoot(host, options.onBeforeRootClose)
         .then((result) => {
@@ -545,9 +604,19 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
   }));
   stops.push(await transport.onSnapshotRequest(() => {
     host.publishSnapshot().catch((e: unknown) => {
-      // another window handed in a newer one first
-      if (!(typeof e === 'object' && e !== null && 'code' in e && (e as { code: unknown }).code === 'bad-snapshot')) reportError(e);
+      // another window handed in a newer one first, or the app has left this workspace
+      if (codeOf(e) !== 'bad-snapshot' && codeOf(e) !== 'workspace-changed') reportError(e);
     });
+  }));
+  stops.push(await transport.onWorkspaceClosed((ended) => {
+    if (ended !== workspace) return;
+    host.close();
+    if (switching) return; // this window did it
+    try {
+      options.onWorkspaceClosed?.();
+    } catch (e) {
+      reportError(e);
+    }
   }));
   const graceMs = options.reconcileGraceMs ?? 10000;
   if (host.primary) {
@@ -559,10 +628,11 @@ export async function joinDock(transport: Transport, options: JoinOptions = {}):
       void (async () => {
         for (const root of Object.keys(store.getState().roots)) {
           if (root === host.root) continue;
+          if (closed) return; // the app has moved on to another workspace meanwhile
           try {
             await transport.openRootWindow(root);
           } catch (e) {
-            reportError(e);
+            if (!closed) reportError(e);
           }
         }
       })();

@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Applied {
+    /// The number of the workspace the operation belongs to (see `Sequencer::numbered`).
+    pub workspace: u64,
     pub seq: u64,
     /// Label of the window that submitted it.
     pub origin: String,
@@ -63,6 +65,7 @@ impl std::error::Error for Error {}
 /// Invariant: `tail` holds exactly the operations `snapshot.seq + 1 ..= seq`, in order.
 #[derive(Default)]
 pub struct Sequencer {
+    workspace: u64,
     seq: u64,
     snapshot: Option<Snapshot>,
     tail: VecDeque<Applied>,
@@ -71,8 +74,14 @@ pub struct Sequencer {
 }
 
 impl Sequencer {
-    pub fn new() -> Self {
-        Self::default()
+    /// The order of the workspace with this number. An app that changes workspace while it runs starts a new order at 0,
+    /// and the number tells whatever is still on its way from the old one apart from the new one's.
+    pub fn numbered(workspace: u64) -> Self {
+        Self { workspace, ..Self::default() }
+    }
+
+    pub fn workspace(&self) -> u64 {
+        self.workspace
     }
 
     #[cfg(test)]
@@ -90,7 +99,7 @@ impl Sequencer {
         self.stored
     }
 
-    #[cfg(test)]
+    /// Whether a window has started the workspace, or a stored one was put in.
     pub fn is_initialized(&self) -> bool {
         self.snapshot.is_some()
     }
@@ -101,7 +110,7 @@ impl Sequencer {
             return Err(Error::NotInitialized);
         }
         self.seq += 1;
-        let applied = Applied { seq: self.seq, origin: origin.to_owned(), client_seq, op };
+        let applied = Applied { workspace: self.workspace, seq: self.seq, origin: origin.to_owned(), client_seq, op };
         self.tail.push_back(applied.clone());
         Ok(applied)
     }
@@ -145,7 +154,7 @@ mod tests {
     use serde_json::json;
 
     fn started() -> Sequencer {
-        let mut s = Sequencer::new();
+        let mut s = Sequencer::numbered(1);
         s.put_snapshot(Snapshot { seq: 0, blob: json!({ "w": 0 }) }).unwrap();
         s
     }
@@ -160,14 +169,14 @@ mod tests {
 
     #[test]
     fn operations_need_a_snapshot_to_apply_to() {
-        let mut s = Sequencer::new();
+        let mut s = Sequencer::numbered(1);
         assert_eq!(s.submit("main", 1, op(1)), Err(Error::NotInitialized));
         assert_eq!(s.seq(), 0);
     }
 
     #[test]
     fn the_first_snapshot_is_the_state_before_any_operation() {
-        let mut s = Sequencer::new();
+        let mut s = Sequencer::numbered(1);
         assert_eq!(s.put_snapshot(Snapshot { seq: 3, blob: json!(null) }), Err(Error::InitialSnapshotMustBeZero(3)));
         assert!(!s.is_initialized());
         s.put_snapshot(Snapshot { seq: 0, blob: json!(null) }).unwrap();

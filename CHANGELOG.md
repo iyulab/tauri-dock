@@ -8,6 +8,28 @@ follow are marked **Breaking**. See *Stability* in the README for what may chang
 
 ## Unreleased
 
+### 2026-12-22
+
+#### Breaking
+
+- `Transport` has two more members, `switchWorkspace` and `onWorkspaceClosed`; `HelloReply` and `Applied` carry the number of
+  the `workspace` they belong to. Only a transport of your own has to follow (the compiler names what is missing); `connect`
+  and `MemoryBroker` do already. The page and the plugin must be from the same checkout: calls now name that number, and the
+  plugin refuses one without it.
+- The `dock:default` permission set includes two more commands, `switch_workspace` and `forget_workspace`. Both are refused
+  unless the app sets `Builder::named_workspaces`, except that the primary window may reopen the workspace the app started
+  with. An app that lists the permissions one by one adds them only if it uses them.
+
+#### Added
+
+- A layout for each person: `Builder::named_workspaces` (or `named_workspaces_in`) keeps workspaces under names of their own,
+  `Host.switchWorkspace(name)` changes to another while the app runs, `openWorkspace(name)` chooses one before `connect`, and
+  `forgetWorkspace(name)` removes one from the machine. `onWorkspaceClosed` tells a window the app opened itself.
+
+#### Fixed
+
+- Closing the primary window before it has joined no longer waits three seconds for a snapshot nobody can give.
+
 ### 2026-11-20
 
 #### Breaking

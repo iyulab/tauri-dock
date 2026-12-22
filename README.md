@@ -141,6 +141,48 @@ Opening a window takes a moment. From the release of a torn-off tab until the pa
 
 Everything that moves between windows is data: the panel's id, title and `params`. **Panel content does not move.** The node you slotted for a panel belongs to the window that created it; the window the panel arrives in creates its own node (`syncContent` above does), and text typed or a scroll position set in the first window stays there. If state should follow a panel, keep it in your application, keyed by panel id.
 
+## A layout for each person
+
+An app that people sign in to on a shared machine keeps one layout per person. Name a directory for them in the builder:
+
+```rust
+tauri_plugin_dock::Builder::new().named_workspaces("workspaces") // <app data>/workspaces/<name>.json
+```
+
+The app starts with the workspace of `persist` (or, without it, with one that is not kept), and the primary window opens another when somebody signs in or out:
+
+```ts
+import type { Workspace } from '@iyulab/dock-core';
+import type { DockRoot } from '@iyulab/dock-core/element';
+import type { Host } from '@iyulab/tauri-dock';
+import { attachRoot } from '@iyulab/tauri-dock/element';
+import { connect, openWorkspace } from '@iyulab/tauri-dock/tauri';
+
+export interface Shown {
+  readonly host: Host;
+  readonly detach: () => void;
+}
+
+// a layout for each person, in the primary window: `name` is who signed in, `shown` what this returned the last time
+export async function showWorkspaceOf(name: string | null, element: DockRoot, initial: Workspace, shown: Shown | null): Promise<Shown> {
+  if (shown === null) {
+    await openWorkspace(name); // nothing is joined yet
+  } else {
+    const { saveError } = await shown.host.switchWorkspace(name); // saves, then ends the other windows and this host
+    if (saveError !== null) console.warn('the layout was not saved:', saveError);
+    shown.detach();
+  }
+  const host = await connect({ root: 'main', initial, onRestoreError: () => initial });
+  return { host, detach: attachRoot(element, host) };
+}
+```
+
+- `host.switchWorkspace(name)` saves the layout, destroys the windows of the extra roots **without asking** (`onBeforeRootClose` is not called: ask about unsaved work first) and closes the host. Panel content is yours: the nodes you slotted for the last person stay in the page until you remove them.
+- `null` goes back to the workspace the app started with, which is what signing out usually means.
+- Leaving always works. A layout that cannot be saved comes back as `saveError`; what a late window or a delayed message still says about the old workspace is refused or ignored, so it cannot reach the next person's.
+- `forgetWorkspace(name)` removes a layout from the machine, with anything set aside beside it. The open one is refused (`workspace-open`): switch first.
+- A name is 1 to 100 characters of `a-z`, `0-9`, `-` and `_`; anything else is refused (`bad-name`). Capital letters are refused because on a file system that ignores case two people would share a file. Use an identifier, not a display name. The files are not encrypted, and they hold panel titles and `params`.
+
 ## What is kept, and what is not
 
 - The workspace (panels, splits, which root each is in) is written to the persisted file when a window hands in a snapshot: 2 seconds after the last operation, after 256 operations in an unbroken run, and when the primary window closes. A force-quit or crash loses at most the operations of the last pause (or the last 256).

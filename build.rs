@@ -2,6 +2,8 @@ const COMMANDS: &[&str] = &[
     "hello",
     "submit",
     "snapshot",
+    "switch_workspace",
+    "forget_workspace",
     "open_root_window",
     "window_at",
     "relay",

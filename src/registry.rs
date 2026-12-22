@@ -46,6 +46,13 @@ impl Registry {
         self.roots.remove(label)
     }
 
+    /// Forgets every window and returns the labels. Labels already handed out are still not reused.
+    pub fn clear(&mut self) -> Vec<String> {
+        let mut labels: Vec<String> = self.roots.drain().map(|(label, _)| label).collect();
+        labels.sort();
+        labels
+    }
+
     /// Every window that shows a root, with that root, ordered by label.
     pub fn entries(&self) -> Vec<(String, String)> {
         let mut all: Vec<_> = self.roots.iter().map(|(label, root)| (label.clone(), root.clone())).collect();
@@ -84,6 +91,17 @@ mod tests {
         assert_eq!(r.release(&a).as_deref(), Some("a root id with spaces / and ünïcode"));
         let b = r.allocate("a root id with spaces / and ünïcode").unwrap();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn clearing_forgets_every_window_but_never_reissues_a_label() {
+        let mut r = Registry::new();
+        r.claim("main", "r1");
+        let old = r.allocate("r2").unwrap();
+        assert_eq!(r.clear(), [old.clone(), "main".to_owned()]);
+        assert!(r.entries().is_empty());
+        assert_eq!(r.claim("main", "other"), "other", "the primary window may claim a root again");
+        assert_ne!(r.allocate("r2").unwrap(), old);
     }
 
     #[test]

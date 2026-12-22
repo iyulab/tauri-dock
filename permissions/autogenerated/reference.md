@@ -1,6 +1,7 @@
 ## Default Permission
 
-Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, open and
+Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, change to
+a workspace kept under another name and remove one (the primary window only), open and
 destroy windows for extra roots, confirm a request to close one, find the window under the cursor and relay drag feedback between windows.
 
 #### This default permission set includes the following:
@@ -8,6 +9,8 @@ destroy windows for extra roots, confirm a request to close one, find the window
 - `allow-hello`
 - `allow-submit`
 - `allow-snapshot`
+- `allow-switch-workspace`
+- `allow-forget-workspace`
 - `allow-open-root-window`
 - `allow-window-at`
 - `allow-relay`
@@ -72,6 +75,32 @@ Enables the destroy_window command without any pre-configured scope.
 <td>
 
 Denies the destroy_window command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dock:allow-forget-workspace`
+
+</td>
+<td>
+
+Enables the forget_workspace command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dock:deny-forget-workspace`
+
+</td>
+<td>
+
+Denies the forget_workspace command without any pre-configured scope.
 
 </td>
 </tr>
@@ -228,6 +257,32 @@ Enables the submit command without any pre-configured scope.
 <td>
 
 Denies the submit command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dock:allow-switch-workspace`
+
+</td>
+<td>
+
+Enables the switch_workspace command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`dock:deny-switch-workspace`
+
+</td>
+<td>
+
+Denies the switch_workspace command without any pre-configured scope.
 
 </td>
 </tr>

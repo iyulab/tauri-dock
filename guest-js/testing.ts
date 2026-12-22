@@ -19,6 +19,12 @@ import type { Applied, HelloReply, Transport, WindowAtReply, WindowEvent } from 
  * ```
  */
 export class MemoryBroker {
+  /** The number of the open workspace; `switchWorkspace` opens the next one. */
+  workspace = 1;
+  /** What each named workspace was left with (`null` is the one the app started with). */
+  readonly stored = new Map<string | null, unknown>();
+  /** The name the open workspace was opened under. */
+  workspaceName: string | null = null;
   seq = 0;
   snapshot: { seq: number; blob: unknown } | null = null;
   tail: Applied[] = [];
@@ -34,6 +40,7 @@ export class MemoryBroker {
   readonly shutdownHandlers = new Map<string, () => void>();
   readonly windowEventHandlers = new Map<string, (event: WindowEvent) => void>();
   readonly snapshotRequestHandlers = new Map<string, () => void>();
+  readonly workspaceClosedHandlers = new Map<string, (workspace: number) => void>();
   /** What `windowAt` answers, in order; the last one repeats. An `Error` is thrown instead. */
   windowAtReplies: Array<WindowAtReply | Error> = [];
   windowAtDelayMs = 0;
@@ -46,6 +53,7 @@ export class MemoryBroker {
   /** What the plugin reports to the primary window's first `hello` when the stored file was unusable. */
   restoreError: string | null = null;
   failNextSubmit: Error | null = null;
+  failNextSwitch: Error | null = null;
   /** The next submit is sequenced and announced, but its result never reaches the caller. */
   hangNextSubmit = false;
 
@@ -56,6 +64,10 @@ export class MemoryBroker {
   }
 
   transport(label: string): Transport {
+    let joined: number | null = null;
+    const current = (): void => {
+      if (joined !== null && joined !== this.workspace) throw Object.assign(new Error('the app has opened another workspace'), { code: 'workspace-changed' });
+    };
     return {
       label,
       listen: (handler) => {
@@ -64,16 +76,19 @@ export class MemoryBroker {
       },
       hello: async (lastSeq, root) => {
         this.calls.push(`${label}:hello:${lastSeq ?? 'none'}`);
+        current();
         const primary = label === this.primary;
         if (primary && root !== undefined && !this.roots.has(label)) this.roots.set(label, root);
         const reply: HelloReply = {
           label,
+          workspace: this.workspace,
           primary,
           root: this.roots.get(label) ?? null,
           primaryRoot: this.roots.get(this.primary) ?? null,
           sync: this.#sync(lastSeq),
           ...(primary && lastSeq === null && this.restoreError !== null ? { restoreError: this.restoreError } : {}),
         };
+        joined = this.workspace;
         this.beforeHelloReply?.();
         return structuredClone(reply);
       },
@@ -84,8 +99,9 @@ export class MemoryBroker {
           this.failNextSubmit = null;
           throw e;
         }
+        current();
         if (!this.snapshot) throw new Error('not-initialized');
-        const applied: Applied = { seq: ++this.seq, origin: label, clientSeq, op: structuredClone(op) };
+        const applied: Applied = { workspace: this.workspace, seq: ++this.seq, origin: label, clientSeq, op: structuredClone(op) };
         this.tail.push(applied);
         this.#announce(applied);
         if (this.hangNextSubmit) {
@@ -96,12 +112,23 @@ export class MemoryBroker {
       },
       snapshot: async (seq, blob) => {
         this.calls.push(`${label}:snapshot:${seq}`);
+        current();
         if (seq > this.seq) throw new Error('snapshot from the future');
         this.snapshot = { seq, blob: structuredClone(blob) };
         this.tail = this.tail.filter((a) => a.seq > seq);
       },
+      switchWorkspace: async (name) => {
+        this.calls.push(`${label}:switch:${name ?? '-'}`);
+        if (this.failNextSwitch) {
+          const e = this.failNextSwitch;
+          this.failNextSwitch = null;
+          throw e;
+        }
+        this.#switch(name);
+      },
       openRootWindow: async (root, at) => {
         this.calls.push(`${label}:open:${root}`);
+        current();
         const existing = [...this.roots].find(([, r]) => r === root)?.[0];
         if (existing) return existing;
         const opened = `dock-${++this.#windows}`;
@@ -149,6 +176,10 @@ export class MemoryBroker {
         this.snapshotRequestHandlers.set(label, handler);
         return () => void this.snapshotRequestHandlers.delete(label);
       },
+      onWorkspaceClosed: async (handler) => {
+        this.workspaceClosedHandlers.set(label, handler);
+        return () => void this.workspaceClosedHandlers.delete(label);
+      },
     };
   }
 
@@ -191,10 +222,23 @@ export class MemoryBroker {
 
   /** Sequences an operation as if some other window had submitted it. */
   inject(origin: string, op: Op, clientSeq = 0): Applied {
-    const applied: Applied = { seq: ++this.seq, origin, clientSeq, op };
+    const applied: Applied = { workspace: this.workspace, seq: ++this.seq, origin, clientSeq, op };
     this.tail.push(applied);
     this.#announce(applied);
     return applied;
+  }
+
+  /** Leaves the open workspace (its newest snapshot is what is stored) and starts the one called `name`. */
+  #switch(name: string | null): void {
+    if (this.snapshot) this.stored.set(this.workspaceName, this.snapshot.blob);
+    const ended = this.workspace++;
+    this.workspaceName = name;
+    this.seq = 0;
+    this.tail = [];
+    this.snapshot = this.stored.has(name) ? { seq: 0, blob: this.stored.get(name) } : null;
+    for (const [label, root] of [...this.roots]) if (label !== this.primary) this.destroyed.push(root);
+    this.roots.clear();
+    for (const handler of [...this.workspaceClosedHandlers.values()]) handler(ended);
   }
 
   #sync(lastSeq: number | null): HelloReply['sync'] {

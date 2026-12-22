@@ -319,6 +319,18 @@
           "markdownDescription": "Denies the destroy_window command without any pre-configured scope."
         },
         {
+          "description": "Enables the forget_workspace command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-forget-workspace",
+          "markdownDescription": "Enables the forget_workspace command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the forget_workspace command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-forget-workspace",
+          "markdownDescription": "Denies the forget_workspace command without any pre-configured scope."
+        },
+        {
           "description": "Enables the hello command without any pre-configured scope.",
           "type": "string",
           "const": "allow-hello",
@@ -391,6 +403,18 @@
           "markdownDescription": "Denies the submit command without any pre-configured scope."
         },
         {
+          "description": "Enables the switch_workspace command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-switch-workspace",
+          "markdownDescription": "Enables the switch_workspace command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the switch_workspace command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-switch-workspace",
+          "markdownDescription": "Denies the switch_workspace command without any pre-configured scope."
+        },
+        {
           "description": "Enables the window_at command without any pre-configured scope.",
           "type": "string",
           "const": "allow-window-at",
@@ -403,10 +427,10 @@
           "markdownDescription": "Denies the window_at command without any pre-configured scope."
         },
         {
-          "description": "Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, open and\ndestroy windows for extra roots, confirm a request to close one, find the window under the cursor and relay drag feedback between windows.\n\n#### This default permission set includes:\n\n- `allow-hello`\n- `allow-submit`\n- `allow-snapshot`\n- `allow-open-root-window`\n- `allow-window-at`\n- `allow-relay`\n- `allow-list-root-windows`\n- `allow-destroy-window`\n- `allow-close-ack`",
+          "description": "Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, change to\na workspace kept under another name and remove one (the primary window only), open and\ndestroy windows for extra roots, confirm a request to close one, find the window under the cursor and relay drag feedback between windows.\n\n#### This default permission set includes:\n\n- `allow-hello`\n- `allow-submit`\n- `allow-snapshot`\n- `allow-switch-workspace`\n- `allow-forget-workspace`\n- `allow-open-root-window`\n- `allow-window-at`\n- `allow-relay`\n- `allow-list-root-windows`\n- `allow-destroy-window`\n- `allow-close-ack`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, open and\ndestroy windows for extra roots, confirm a request to close one, find the window under the cursor and relay drag feedback between windows.\n\n#### This default permission set includes:\n\n- `allow-hello`\n- `allow-submit`\n- `allow-snapshot`\n- `allow-open-root-window`\n- `allow-window-at`\n- `allow-relay`\n- `allow-list-root-windows`\n- `allow-destroy-window`\n- `allow-close-ack`"
+          "markdownDescription": "Lets a window join the shared workspace: receive the operation order, submit operations, store snapshots, change to\na workspace kept under another name and remove one (the primary window only), open and\ndestroy windows for extra roots, confirm a request to close one, find the window under the cursor and relay drag feedback between windows.\n\n#### This default permission set includes:\n\n- `allow-hello`\n- `allow-submit`\n- `allow-snapshot`\n- `allow-switch-workspace`\n- `allow-forget-workspace`\n- `allow-open-root-window`\n- `allow-window-at`\n- `allow-relay`\n- `allow-list-root-windows`\n- `allow-destroy-window`\n- `allow-close-ack`"
         }
       ]
     }
